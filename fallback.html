@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ÆEA Bridge · Backend Fallback</title>
+<style>
+:root {
+    --bg: #050510;
+    --panel: #0a0a18;
+    --border: #335577;
+    --border-bright: #4488aa;
+    --text: #aaccff;
+    --text-dim: #6688aa;
+    --text-bright: #44ffcc;
+    --green: #00ff88;
+    --red: #ff4466;
+    --gold: #ffaa44;
+    --cyan: #44ddff;
+    --projection-color: #aa66ff;
+}
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Courier New', monospace;
+    min-height: 100vh;
+    line-height: 1.6;
+}
+.container {
+    max-width: 720px;
+    margin: 0 auto;
+    padding: 32px 20px 64px;
+}
+h1 {
+    color: var(--text-bright);
+    font-size: 1.4rem;
+    letter-spacing: 2px;
+    margin-bottom: 4px;
+}
+.subtitle {
+    color: var(--text-dim);
+    font-size: 0.7rem;
+    letter-spacing: 1px;
+    margin-bottom: 28px;
+}
+.panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 14px 18px;
+    margin-bottom: 14px;
+}
+.panel-title {
+    color: var(--cyan);
+    font-size: 0.7rem;
+    font-weight: bold;
+    letter-spacing: 1px;
+    margin-bottom: 8px;
+    text-transform: uppercase;
+}
+.row {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 3px 0;
+    border-bottom: 1px solid rgba(51,85,119,0.15);
+    font-size: 0.65rem;
+}
+.row:last-child { border-bottom: none; }
+.row .lbl { color: var(--text-dim); flex: 0 0 140px; }
+.row .val { color: var(--text-bright); text-align: right; word-break: break-all; }
+.row .val.ok { color: var(--green); }
+.row .val.err { color: var(--red); }
+.row .val.warn { color: var(--gold); }
+.row .val.proj { color: var(--projection-color); }
+a { color: var(--cyan); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.endpoint-list {
+    list-style: none;
+    font-size: 0.6rem;
+}
+.endpoint-list li {
+    padding: 3px 0;
+    border-bottom: 1px solid rgba(51,85,119,0.15);
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+}
+.endpoint-list li:last-child { border-bottom: none; }
+.endpoint-list .method { color: var(--gold); flex: 0 0 60px; }
+.endpoint-list .path { color: var(--text-bright); flex: 0 0 200px; }
+.endpoint-list .desc { color: var(--text-dim); text-align: right; }
+.status-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.7rem;
+    margin-bottom: 12px;
+}
+.status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-dim);
+}
+.status-dot.ok { background: var(--green); box-shadow: 0 0 6px var(--green); }
+.status-dot.err { background: var(--red); box-shadow: 0 0 6px var(--red); }
+.status-dot.wait { background: var(--gold); box-shadow: 0 0 6px var(--gold); }
+.note {
+    color: var(--text-dim);
+    font-size: 0.55rem;
+    line-height: 1.7;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid rgba(51,85,119,0.2);
+}
+.note b { color: var(--gold); }
+code {
+    background: rgba(20,30,50,0.9);
+    padding: 1px 5px;
+    border-radius: 3px;
+    font-size: 0.6rem;
+    color: var(--cyan);
+}
+.footer {
+    text-align: center;
+    color: var(--text-dim);
+    font-size: 0.55rem;
+    letter-spacing: 2px;
+    margin-top: 40px;
+}
+</style>
+</head>
+<body>
+<div class="container">
+
+<h1>⚡ ÆEA BRIDGE</h1>
+<div class="subtitle">HEROKU BACKEND · MQL4-PARITY PORT · v4.6.0</div>
+
+<div class="status-line">
+    <div class="status-dot wait" id="dot"></div>
+    <span id="statusText">Probing bridge…</span>
+</div>
+
+<div class="panel">
+    <div class="panel-title">Bridge Endpoint</div>
+    <div class="row"><span class="lbl">Origin</span><span class="val" id="origin">—</span></div>
+    <div class="row"><span class="lbl">Version</span><span class="val" id="version">—</span></div>
+    <div class="row"><span class="lbl">Engine Initialized</span><span class="val" id="engineInit">—</span></div>
+    <div class="row"><span class="lbl">Symbol</span><span class="val" id="symbol">—</span></div>
+    <div class="row"><span class="lbl">Provider</span><span class="val proj" id="provider">—</span></div>
+    <div class="row"><span class="lbl">OHLCV Bars</span><span class="val" id="ohlcv">—</span></div>
+    <div class="row"><span class="lbl">Bar Closes</span><span class="val" id="barCloses">—</span></div>
+    <div class="row"><span class="lbl">Signals</span><span class="val" id="signals">—</span></div>
+    <div class="row"><span class="lbl">Indicator Passes</span><span class="val" id="indPasses">—</span></div>
+    <div class="row"><span class="lbl">Imbalance Fires</span><span class="val" id="imbFires">—</span></div>
+    <div class="row"><span class="lbl">Relay Healthy</span><span class="val" id="relayHealthy">—</span></div>
+    <div class="row"><span class="lbl">Last Price Update</span><span class="val" id="lastUpdate">—</span></div>
+    <div class="row"><span class="lbl">Projection Computed</span><span class="val proj" id="projComputed">—</span></div>
+</div>
+
+<div class="panel">
+    <div class="panel-title">Available Endpoints</div>
+    <ul class="endpoint-list">
+        <li><span class="method">GET</span><span class="path">/health</span><span class="desc">liveness probe (no auth)</span></li>
+        <li><span class="method">GET</span><span class="path">/config</span><span class="desc">bridge configuration</span></li>
+        <li><span class="method">GET</span><span class="path">/settings</span><span class="desc">11 FF inputs</span></li>
+        <li><span class="method">GET</span><span class="path">/toasts</span><span class="desc">incremental notifications</span></li>
+        <li><span class="method">GET</span><span class="path">/projection</span><span class="desc">arc-length forward path</span></li>
+        <li><span class="method">GET</span><span class="path">/state</span><span class="desc">engine state (legacy)</span></li>
+        <li><span class="method">GET</span><span class="path">/miniapp-state</span><span class="desc">authoritative TWA state</span></li>
+        <li><span class="method">GET</span><span class="path">/ohlcv</span><span class="desc">historical bars</span></li>
+        <li><span class="method">GET</span><span class="path">/signals</span><span class="desc">recent signal history</span></li>
+        <li><span class="method">GET</span><span class="path">/fvg</span><span class="desc">user FVG anchors</span></li>
+        <li><span class="method">GET</span><span class="path">/probe</span><span class="desc">relay diagnostics</span></li>
+        <li><span class="method">GET</span><span class="path">/diagnostics</span><span class="desc">full engine snapshot</span></li>
+        <li><span class="method">GET</span><span class="path">/orders</span><span class="desc">open simulated orders</span></li>
+        <li><span class="method">GET</span><span class="path">/regime-map</span><span class="desc">per-bar classification</span></li>
+        <li><span class="method">GET</span><span class="path">/indicators</span><span class="desc">indicator series</span></li>
+        <li><span class="method">GET</span><span class="path">/log</span><span class="desc">server log buffer</span></li>
+        <li><span class="method">POST</span><span class="path">/handshake</span><span class="desc">Telegram initData exchange</span></li>
+        <li><span class="method">POST</span><span class="path">/projection/refresh</span><span class="desc">recompute projection</span></li>
+        <li><span class="method">POST</span><span class="path">/fvg</span><span class="desc">commit FVG anchor</span></li>
+        <li><span class="method">POST</span><span class="path">/reset</span><span class="desc">manual state reset</span></li>
+        <li><span class="method">POST</span><span class="path">/settings</span><span class="desc">apply FF inputs</span></li>
+        <li><span class="method">POST</span><span class="path">/symbol</span><span class="desc">change active symbol</span></li>
+        <li><span class="method">POST</span><span class="path">/order</span><span class="desc">place simulated order</span></li>
+        <li><span class="method">POST</span><span class="path">/order/close</span><span class="desc">close one or all</span></li>
+        <li><span class="method">DELETE</span><span class="path">/fvg/&lt;idx&gt;</span><span class="desc">delete FVG anchor</span></li>
+    </ul>
+    <div class="note">
+        All non-<code>/health</code> endpoints require <code>X-Telegram-Init-Data</code> when <code>REQUIRE_AUTH=1</code>.
+        This page itself is served without auth so a direct browser visit can confirm the bridge is online.
+    </div>
+</div>
+
+<div class="panel">
+    <div class="panel-title">Sibling Repositories</div>
+    <div class="row"><span class="lbl">Frontend</span><span class="val"><code>aei-miniapp</code> — GitHub Pages TWA</span></div>
+    <div class="row"><span class="lbl">Backend</span><span class="val"><code>aei-backend</code> — this repo (Heroku)</span></div>
+    <div class="row"><span class="lbl">Relay</span><span class="val"><code>aei-relay</code> — Cloudflare Workers (Kraken + Stooq + Binance + CoinGecko + Yahoo)</span></div>
+    <div class="note">
+        The ÆEA Mini App lives in the <b>frontend</b> repo. This backend page is a diagnostic surface only —
+        it is <b>not</b> the TWA. To launch the actual Mini App, open it from Telegram via the bot's menu button,
+        or visit the GitHub Pages URL with <code>?backend=&lt;this-origin&gt;/</code> appended.
+        <br><br>
+        <b>v4.6.0:</b> Kraken is the primary crypto provider (free, open, no KYC, low latency).
+        Stooq is the primary equities/futures provider (free, open, no KYC, CSV, low latency).
+        Yahoo is the primary forex/indices provider. Binance and CoinGecko are crypto fallbacks.
+        The crypto universe is the live-triple intersection of Kraken/Binance/CoinGecko coverage.
+    </div>
+</div>
+
+<div class="footer">
+    ÆEA v4.6.0 · Final Edition 3 · Natalia Tanyatia · LOGOS = Φ = Truth = Path = Origin
+</div>
+
+</div>
+
+<script>
+(function() {
+'use strict';
+const BASE = window.location.origin;
+
+function setText(id, text, cls) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = text;
+    if (cls !== undefined) {
+        el.className = 'val' + (cls ? ' ' + cls : '');
+    }
+}
+
+async function probe() {
+    const dot = document.getElementById('dot');
+    const statusText = document.getElementById('statusText');
+    setText('origin', BASE);
+    try {
+        const res = await fetch(BASE + '/health', { headers: { 'Accept': 'application/json' } });
+        if (!res.ok) {
+            dot.className = 'status-dot err';
+            statusText.textContent = 'Bridge returned HTTP ' + res.status;
+            setText('version', '—', 'err');
+            return;
+        }
+        const data = await res.json();
+        dot.className = 'status-dot ok';
+        statusText.textContent = 'Bridge online';
+        setText('version', data.version || '—');
+        setText('engineInit', String(data.engine_initialized), data.engine_initialized ? 'ok' : 'warn');
+        setText('symbol', data.symbol || '—');
+        setText('provider', data.provider || '—', 'proj');
+        setText('ohlcv', String(data.ohlcv_count ?? '—'));
+        setText('barCloses', String(data.bar_close_count ?? '—'));
+        setText('signals', String(data.signal_count ?? '—'));
+        setText('indPasses', String(data.indicator_populate_count ?? '—'));
+        setText('imbFires', String(data.imbalance_fire_count ?? '—'));
+        setText('relayHealthy', data.relay_healthy ? 'yes' : 'no', data.relay_healthy ? 'ok' : 'err');
+        setText('lastUpdate', data.last_price_update || 'never');
+        setText('projComputed', data.projection_computed_at || 'never', 'proj');
+    } catch (e) {
+        dot.className = 'status-dot err';
+        statusText.textContent = 'Bridge unreachable: ' + (e.message || e);
+        setText('version', '—', 'err');
+    }
+}
+
+probe();
+setInterval(probe, 5000);
+
+})();
+</script>
+</body>
+</html>

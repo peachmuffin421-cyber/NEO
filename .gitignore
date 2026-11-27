@@ -1,0 +1,21 @@
+# AEI single-backend - merged from the three original .gitignores
+.env
+.env.local
+*.pem
+*.key
+*.crt
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+.wrangler/
+Procfile.local
+Procfile.windows

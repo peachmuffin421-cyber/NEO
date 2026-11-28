@@ -125,8 +125,10 @@ class _H(BaseHTTPRequestHandler):
         b = body.encode() if isinstance(body, str) else body
         self.send_response(code); self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b))); self.send_header("Cache-Control", "no-store")
-        # No framing / no external origins: this is a loopback page, not an embeddable app.
-        self.send_header("X-Frame-Options", "DENY"); self.end_headers(); self.wfile.write(b)
+        # FIX (audit): do NOT send X-Frame-Options: DENY. Cloud Shell Web Preview
+        # can embed in an iframe in some layouts; DENY would blank the page.
+        # This is still a loopback page, not a public app.
+        self.end_headers(); self.wfile.write(b)
     def do_GET(self):
         if self.path in ("/", "/index.html"): self._send(200, HTML, "text/html; charset=utf-8")
         elif self.path == "/api/state": self._send(200, json.dumps(_state()), "application/json")

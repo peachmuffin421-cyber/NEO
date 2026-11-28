@@ -15,7 +15,9 @@ Single repo, one process, no relay, no listener.
   by run.sh in .env and loaded from env/.env. This file itself never writes
   any file.
 - Dashboard: optional, in dashboard.py. Started only when ENABLE_DASHBOARD=1.
-  Binds 127.0.0.1 only. main() prints its link first and every 10 ticks.
+  Binds 127.0.0.1 only. main() prints its preview + loopback links FIRST
+  (before OnInit), verifies /health, and re-prints the link as the last
+  line after EVERY iteration so it stays ahead of the cursor.
 - Engine / indicators / execution / FVG / arc projection: unchanged in behaviour
   from the audited port. De-duplicated: every top-level def/class appears once.
 """
@@ -5420,18 +5422,54 @@ class AEEA_Engine:
 # ============================================================================
 # DASHBOARD WIRING + HEADLESS LOOP (single-repo spec)
 # ============================================================================
-def _dashboard_link(port: int) -> str:
-    """Cloud Shell preview URL inside Cloud Shell, loopback otherwise."""
+def _dashboard_links(port: int):
+    """Return (preview_url_or_None, loopback_url).
+
+    FIX (audit P0-1): Cloud Shell docs say the preview URL is
+    https://$PORT-$WEB_HOST  (dash, NOT -dot-).
+    Old code printed https://{port}-dot-{WEB_HOST}, which does not resolve
+    to the Cloud Shell proxy, so clicking it could never load.
+    Example: WEB_HOST=cs-123...cloudshell.dev, port 8080 ->
+    correct https://8080-cs-123...cloudshell.dev
+    """
     web_host = os.getenv("WEB_HOST", "").strip()
+    loopback = f"http://127.0.0.1:{port}"
     if web_host:
-        return f"https://{port}-dot-{web_host}"
-    return f"http://127.0.0.1:{port}"
+        preview = f"https://{port}-{web_host}"
+        return preview, loopback
+    return None, loopback
+
+
+def _dashboard_link(port: int) -> str:
+    """Back-compat helper: preview URL if available, else loopback."""
+    preview, loopback = _dashboard_links(port)
+    return preview or loopback
+
+
+def _verify_dashboard(port: int, timeout_s: float = 2.0) -> bool:
+    """Poll 127.0.0.1:port/health until 200 or timeout. True if listening."""
+    import urllib.request as _urllib_req
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            with _urllib_req.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+                if r.status == 200:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.2)
+    return False
 
 
 def _maybe_start_dashboard(engine):
-    """Start dashboard.py only when ENABLE_DASHBOARD=1. Returns (port, link) or (None, None)."""
+    """Start dashboard.py only when ENABLE_DASHBOARD=1.
+
+    Returns (port, preview_url_or_None, loopback_url, status) where status is
+    one of "on" / "off" / "failed". Callers must print OFF / FAILED visibly;
+    silently returning None was why a dead dashboard looked like a working one.
+    """
     if os.getenv("ENABLE_DASHBOARD", "0").strip() not in ("1", "true", "yes"):
-        return None, None
+        return None, None, None, "off"
     try:
         port = int(os.getenv("DASHBOARD_PORT", "8080").strip() or "8080")
     except ValueError:
@@ -5445,15 +5483,18 @@ def _maybe_start_dashboard(engine):
         import dashboard as _dashboard_mod
     except Exception as e:
         logger.warning(f"Dashboard requested but dashboard.py could not be imported: {e}")
-        return None, None
+        return None, None, None, "failed"
     try:
         _dashboard_mod.start(engine, port=port, controls=controls, token=token)
     except Exception as e:
-        logger.warning(f"Dashboard failed to start on port {port}: {e}")
-        return None, None
-    link = _dashboard_link(port)
-    logger.info(f"Dashboard: {link} (127.0.0.1:{port}, controls={'on' if controls else 'off'})")
-    return port, link
+        logger.warning(f"Dashboard failed to start on port {port}: {e} (already in use? old run still holding it?)")
+        return None, None, None, "failed"
+    if not _verify_dashboard(port):
+        logger.warning(f"Dashboard started but /health did not answer on 127.0.0.1:{port} - not printing a dead link.")
+        return None, None, None, "failed"
+    preview, loopback = _dashboard_links(port)
+    logger.info(f"Dashboard: {preview or loopback} (127.0.0.1:{port}, controls={'on' if controls else 'off'})")
+    return port, preview, loopback, "on"
 
 
 def _prompt_credentials(need_token: bool = True, need_chat: bool = True):
@@ -5503,14 +5544,33 @@ def main():
     _ACTIVE_CHAT = chat
 
     engine = AEEA_Engine()
+
+    # FIX (audit P1): dashboard link FIRST, before OnInit logs, and then
+    # re-printed as the LAST line after every iteration, so the terminal
+    # cursor (heavy vertical bar) always sits just after a fresh link.
+    # Old code printed it after OnInit and only every 10 ticks (5 min at
+    # UPDATE_INTERVAL=30), so it scrolled off-screen and was never ahead
+    # of the cursor.
+    _dash_port, _dash_preview, _dash_loopback, _dash_status = _maybe_start_dashboard(engine)
+    if _dash_status == "on":
+        _dash_link = _dash_preview or _dash_loopback
+        print(f"Dashboard preview: {_dash_preview}" if _dash_preview else f"Dashboard: {_dash_loopback}", flush=True)
+        print(f"Dashboard local: {_dash_loopback}", flush=True)
+        print(f"Dashboard: in Cloud Shell click Web Preview -> Preview on port {_dash_port} (must match DASHBOARD_PORT)", flush=True)
+        logger.info(f"Dashboard preview: {_dash_preview}" if _dash_preview else f"Dashboard: {_dash_loopback}")
+        logger.info(f"Dashboard local: {_dash_loopback}")
+    elif _dash_status == "off":
+        print(f"Dashboard: OFF (ENABLE_DASHBOARD=0) - set ENABLE_DASHBOARD=1 and restart to enable. Preview port must match DASHBOARD_PORT={os.getenv('DASHBOARD_PORT', '8080')}", flush=True)
+        logger.info("Dashboard: OFF (ENABLE_DASHBOARD=0)")
+        _dash_link = None
+    else:
+        _dash_port_fallback = os.getenv("DASHBOARD_PORT", "8080")
+        print(f"Dashboard: FAILED to start on port {_dash_port_fallback} - already in use? Old run still holding it? Engine keeps running, dashboard will NOT load.", flush=True)
+        logger.warning(f"Dashboard: FAILED to start on port {_dash_port_fallback}")
+        _dash_link = None
+
     engine.OnInit()
     _ensure_push_worker()
-
-    # Dashboard link FIRST, before any engine output (spec).
-    _dash_port, _dash_link = _maybe_start_dashboard(engine)
-    if _dash_link:
-        print(f"Dashboard: {_dash_link}", flush=True)
-        logger.info(f"Dashboard: {_dash_link}")
 
     _send_via_bot_api(
         f"\U0001f7e2 *AE EA push-only started*\n*Symbol:* `{SYMBOL}`\n*Interval:* {UPDATE_INTERVAL}s\n"
@@ -5541,12 +5601,17 @@ def main():
                     )
                 except Exception:
                     logger.exception(f"Feed iteration #{iteration} failed")
-            # Re-print dashboard link every 10 ticks (spec: every 10 ticks / 2 min).
-            if _dash_link and iteration % 10 == 0:
-                print(f"Dashboard: {_dash_link}", flush=True)
-                logger.info(f"Dashboard: {_dash_link}")
+            # FIX (audit P1): re-print dashboard link as the LAST line after
+            # EVERY iteration, not every 10 ticks. This is what keeps it
+            # ahead of the cursor at all times. When OFF/FAILED, print nothing
+            # here (OFF/FAILED was already printed once at startup).
+            if _dash_status == "on":
+                _line_preview = _dash_preview or _dash_loopback
+                print(f"Dashboard: {_line_preview} | Local: {_dash_loopback} | Web Preview -> Preview on port {_dash_port}", flush=True)
             time.sleep(UPDATE_INTERVAL)
     except KeyboardInterrupt:
+
+
         logger.info("Stopping (Ctrl+C).")
         _send_via_bot_api("\U0001f534 *AE EA push-only stopped*")
 

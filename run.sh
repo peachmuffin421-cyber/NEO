@@ -114,6 +114,19 @@ chmod 600 .env
 
 # --- 6. Export every non-token var for main.py (this run) ---
 export TELEGRAM_CHAT_ID SYMBOL UPDATE_INTERVAL ENABLE_DASHBOARD DASHBOARD_PORT ENABLE_DASHBOARD_CONTROLS DASHBOARD_TOKEN
+
+# FIX (audit): make dashboard ON/OFF visible before token prompt, so off-by-default
+# is not silent. .env pins ENABLE_DASHBOARD=0 after first run; this line shows it.
+if [ "${ENABLE_DASHBOARD:-0}" = "1" ]; then
+  echo "Dashboard: ENABLED - after start, use Web Preview -> Preview on port ${DASHBOARD_PORT} (must match DASHBOARD_PORT)." >&2
+  if [ -n "${WEB_HOST:-}" ]; then
+    echo "Dashboard: preview URL will be https://${DASHBOARD_PORT}-${WEB_HOST} | local http://127.0.0.1:${DASHBOARD_PORT}" >&2
+  else
+    echo "Dashboard: WEB_HOST is empty (not in Cloud Shell?) - preview URL will fall back to http://127.0.0.1:${DASHBOARD_PORT}" >&2
+  fi
+else
+  echo "Dashboard: OFF (ENABLE_DASHBOARD=0) - run with ENABLE_DASHBOARD=1 to enable, e.g. ENABLE_DASHBOARD=1 bash run.sh" >&2
+fi
 for _v in PUSH_ON_SIGNAL PUSH_ON_EXECUTION PUSH_ON_FVG PUSH_ON_CLOSE PUSH_DEDUP_WINDOW_MS; do
   if [ -n "${!_v:-}" ]; then export "$_v"; fi
 done

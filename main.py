@@ -1,117 +1,73 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ÆEA TELEGRAM BOT — HEROKU DEPLOYMENT + LOCAL WEB GUI BRIDGE
-Faithful Unabridged Port of ÆEA.mq4
-Data Feed: Cloudflare Worker Relay (Kraken / Stooq / Binance / CoinGecko / Yahoo upstreams)
-Platform: Heroku + Telegram Bot + Local HTTPS Bridge (index.html)
-Author: Natalia Tanyatia
-Version: vFinal (Audit-Patched Edition 4 — Dime/Count/Toll-Patched + Alert-Patched + Commission-Frozen)
+AE EA - Push-Only Single Repo (main.py)
+Single repo, one process, no relay, no listener.
 
-Audit-Patched Edition 4 is an additive-only release on top of the
-Audit-Patched Edition 3. It applies the D-1 through D-4 patches from the
-Dime/Count/Toll Audit, the C-A1 through C-A3 patches from the Missing-
-Alert Audit, and the D-11 commission-freeze patch from the Commission
-Audit. The patches are:
-
-D-1 (critical). _dispatch_diamond_subblock, _dispatch_ruby_subblock,
-_dispatch_hawk_subblock, and _dispatch_dove_subblock now perform the
-FF's `dime = mem;` pre-stamp as their first statement. In Edition 3,
-the subblocks wrote st.dime and st.mem together on every branch and
-never read the pre-stamp. The FF's `else if((mem==1)||(dime==1))` and
-`else if((mem==0)||(dime==0))` branches read the pre-stamp. The port
-now preserves that read. The stale `dime` that Edition 3 carried from
-a previous tick's _on_gaurd(0) is no longer read.
-
-D-2 (critical). _execute_kronecker_block no longer short-circuits
-after the toll block. In Edition 3, `if st.toll == 1 ...: return`
-skipped the count block whenever the toll block fired. The FF's toll
-block and count block are independent `if` statements in the same
-tick; both fire if both counters are 1. The port now matches the FF:
-toll-buy, toll-sell, count-buy, count-sell, all four evaluated in
-order, no early return.
-
-D-3 (critical). _execute_kronecker_block no longer resets st.toll or
-st.count in the caller. The FF's subblock bodies reset them; the
-helpers own the reset. This matches the FF's `toll = 0; tally = "";
-count = 0; tally = "";` placement inside each subblock.
-
-D-4 (critical). The `st.signal = Decimal('0.0'); st.toll = 0; st.tally
-= ""; st.GF = True; st.signature = True` reset is moved from the
-caller into the end of each helper. The FF's reset is on the
-`signal = 0; toll = 0; tally = ""; GF = true; signature = true;` line
-at the end of each subblock, and the subblock body reads `signal` at
-its pre-dispatch value during the branch chain. The port now matches.
-
-C-A1 (critical). Every FF Alert(...) site that reaches the user is
-now emitted as a UI toast AND a Telegram push. The Long/Short alerts,
-the Sin./Sine. edge-case alerts, and the Diamond/Ruby/Hawk/Dove/
-Whisky/Wine/Watter/Blood body alerts are all wired. The new alert
-kinds are: "long", "short", "sin", "sine". The header alerts
-(Diamond/Ruby) fire at the top of each toll/count subblock, before
-the branch chain, matching the FF's placement.
-
-C-A2 (critical). The _format_push_message function now handles the
-"alert" kind with sub-kinds long, short, sin, sine. The
-_telegram_push path dispatches them. The PUSH_ON_SIGNAL gate is
-reused for these alerts (they are signal-class, not execution-class).
-
-C-A3 (minor). The index.html toast renderer (Segment 3) gains the
-"alert" kind. This patch is in index.html, not app.py.
-
-D-11 (critical). The Commission Audit found that _S() and the signal
-trigger blocks in _execute_kronecker_block used the dynamic
-self._com_price() instead of the frozen self._com_price_frozen. The
-FF computes `com = Commssion * Point` once at OnInit and reuses it.
-The port's dynamic _com_price() could change mid-session if
-_point_size changed (e.g. on symbol change). The port now uses the
-frozen value in _S() and in _execute_kronecker_block, and re-freezes
-on settings apply. _com_price() is preserved for the probe/diagnostic
-path (informational only).
-
-Every FF-invariant line, every Print() string, every Alert() emoji,
-every state transition, every send-path retry, every projection/
-execution gating rule, and every CS translation already present in
-the prior editions is preserved verbatim. No internal variable name,
-no function name, no endpoint path, and no env-var name has been
-altered.
+- Feed: direct Kraken -> Binance -> CoinGecko -> Yahoo (crypto),
+  Stooq -> Yahoo (equities/futures), Yahoo (FX/indices). No Cloudflare Worker.
+- Telegram: outbound-only POST to https://api.telegram.org/bot<token>/sendMessage
+  via stdlib urllib. Never polls, never sets a webhook, never calls getUpdates.
+- Credentials: TELEGRAM_BOT_TOKEN is prompt-only, every run (hidden via
+  getpass), exported in memory for this run only, NEVER written to disk.
+  All other vars (TELEGRAM_CHAT_ID, SYMBOL, UPDATE_INTERVAL, ENABLE_DASHBOARD,
+  DASHBOARD_PORT, ENABLE_DASHBOARD_CONTROLS, DASHBOARD_TOKEN) are persisted
+  by run.sh in .env and loaded from env/.env. This file itself never writes
+  any file.
+- Dashboard: optional, in dashboard.py. Started only when ENABLE_DASHBOARD=1.
+  Binds 127.0.0.1 only. main() prints its link first and every 10 ticks.
+- Engine / indicators / execution / FVG / arc projection: unchanged in behaviour
+  from the audited port. De-duplicated: every top-level def/class appears once.
 """
-
 __version__ = "final"
 
-import asyncio
-import hashlib
-import hmac
+
+
+
 import json
+
 import math
+
 import os
+
 import queue
+
 import sys
-import ssl
+import getpass
+
+
 import logging
-import subprocess
+
+
 import threading
+
 import time
-import re as _re_bridge
+
+
 import urllib.parse
+
 import urllib.request
+
 import urllib.error
+
 from collections import deque
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qsl
+
+
+
 from dataclasses import dataclass, field
+
 from datetime import datetime
+
 from typing import List, Dict, Optional, Tuple, Any
+
 from fractions import Fraction as PyFraction
+
 from decimal import Decimal, getcontext
 
 getcontext().prec = 50
 
 ARC_COHERENCE_TOLERANCE = 1e-6
 
-# ============================================================================
-# D-RES-10: SYMBOLIC π DERIVATION
-# ============================================================================
 def _compute_pi_decimal() -> Decimal:
     _saved_prec = getcontext().prec
     getcontext().prec = 60
@@ -140,14 +96,11 @@ def _compute_pi_decimal() -> Decimal:
     return pi_val
 
 _PI_D: Decimal = _compute_pi_decimal()
+
 _TWO_PI_D: Decimal = _PI_D * Decimal(2)
-# M-3: 15-digit convergent of π. Relative error ≈ 3×10⁻¹⁶, compatible
-# with the 5-decimal-place final quantization of the projection.
+
 _PI_FRAC: PyFraction = PyFraction(3141592653589793, 1000000000000000)
 
-# ============================================================================
-# EXACT FRACTION WRAPPER
-# ============================================================================
 class Fraction:
     __slots__ = ('_f',)
 
@@ -307,9 +260,6 @@ class Fraction:
     def __repr__(self):
         return f"Fraction({self._f.numerator}/{self._f.denominator})"
 
-# ============================================================================
-# C-3: ULP-SAFE THRESHOLD COMPARISON
-# ============================================================================
 def _dec_to_frac_exact(d: Decimal) -> PyFraction:
     """Lift a Decimal to an exact PyFraction via its digit tuple.
     No float64 round-trip. This is the C-3 primitive: it allows the
@@ -342,9 +292,6 @@ def _cmp_frac(dec_value: Decimal, frac_threshold: PyFraction) -> int:
         return 1
     return 0
 
-# ============================================================================
-# C-2 / m-6: CS-TRANSLATION HELPERS
-# ============================================================================
 def _md_escape(value) -> str:
     if value is None:
         return "—"
@@ -504,34 +451,46 @@ def _looks_like_length_error(desc: str) -> bool:
         return True
     return False
 
-# ============================================================================
-# CONSTANTS & CONFIGURATION — MQL4 PARITY
-# ============================================================================
 COMMISSION: Decimal = Decimal('0.0')
+
 STOP_LOSS: Decimal = Decimal('0.0')
+
 TAKE_PROFIT: Decimal = Decimal('0.0')
+
 LOT_SIZE: Decimal = Decimal('0.01')
+
 SLIPPAGE: int = 100
+
 MAX_PERIOD: int = 60
+
 MIN_PERIOD: int = 3
+
 X_PERIOD: int = MAX_PERIOD + 2
+
 Y_START: int = MIN_PERIOD - 2
+
 MIN_HISTORY_WINDOW: int = 52
+
 Memory: int = -1
 
 MAX_MIN_GAP: int = int(os.getenv("MAX_MIN_GAP", "2"))
+
 MIN_PERIOD_FLOOR: int = int(os.getenv("MIN_PERIOD_FLOOR", "3"))
+
 MAX_PERIOD_MIN: int = MIN_PERIOD_FLOOR + MAX_MIN_GAP
+
 MAX_PERIOD_MAX: int = 1000
+
 MIN_PERIOD_MIN: int = MIN_PERIOD_FLOOR
+
 MIN_PERIOD_MAX: int = 1000
 
-# ============================================================================
-# E-3: ARC-LENGTH PROJECTION PARAMETERS
-# ============================================================================
 ARC_PROJECTION_HORIZON: int = int(os.getenv("ARC_PROJECTION_HORIZON", "30"))
+
 ARC_PROJECTION_STEP: int = int(os.getenv("ARC_PROJECTION_STEP", "1"))
+
 _ARC_PROJECTION_DAMPING_RAW: str = os.getenv("ARC_PROJECTION_DAMPING", "0.94").strip()
+
 try:
     ARC_PROJECTION_DAMPING_D: Decimal = Decimal(_ARC_PROJECTION_DAMPING_RAW)
     if not (Decimal('0.0') < ARC_PROJECTION_DAMPING_D < Decimal('1.0')):
@@ -544,33 +503,36 @@ except Exception as _arc_damp_exc:
         f"{_ARC_PROJECTION_DAMPING_RAW!r} ({_arc_damp_exc})"
     ) from _arc_damp_exc
 
-# ============================================================================
-# M-9 / C-3: EXACT SYMBOLIC THRESHOLDS + FRACTION SHADOWS
-# ============================================================================
 F_THRESHOLD: Fraction = Fraction(200, 3)
+
 G_THRESHOLD: Fraction = Fraction(100, 3)
+
 GF_TOLERANCE: Fraction = Fraction(40, 15)
 
 F_THRESHOLD_D: Decimal = F_THRESHOLD.to_decimal()
+
 G_THRESHOLD_D: Decimal = G_THRESHOLD.to_decimal()
+
 GF_TOLERANCE_D: Decimal = GF_TOLERANCE.to_decimal()
 
 F_PLUS_GF_D: Decimal = (F_THRESHOLD + GF_TOLERANCE).to_decimal()
+
 G_MINUS_GF_D: Decimal = (G_THRESHOLD - GF_TOLERANCE).to_decimal()
 
-# C-3: exact PyFraction thresholds used by _cmp_frac() in _M()/_N().
 F_PLUS_GF_FRAC: PyFraction = F_THRESHOLD._f + GF_TOLERANCE._f
+
 G_MINUS_GF_FRAC: PyFraction = G_THRESHOLD._f - GF_TOLERANCE._f
 
 F_THRESHOLD_F64: float = float(F_THRESHOLD_D)
+
 G_THRESHOLD_F64: float = float(G_THRESHOLD_D)
+
 GF_TOLERANCE_F64: float = float(GF_TOLERANCE_D)
+
 F_PLUS_GF_F: float = float(F_PLUS_GF_D)
+
 G_MINUS_GF_F: float = float(G_MINUS_GF_D)
 
-# ============================================================================
-# M-1: SYMBOL DIGITS TABLE (Point-Size Emulation)
-# ============================================================================
 _DEFAULT_SYMBOL_DIGITS: Dict[str, int] = {
     "BTC-USD": 2, "ETH-USD": 2,
     "GRAM-USD": 3, "TON-USD": 3,
@@ -696,48 +658,38 @@ def _load_symbol_digits() -> Dict[str, int]:
     return dict(_DEFAULT_SYMBOL_DIGITS)
 
 SYMBOL_DIGITS: Dict[str, int] = _load_symbol_digits()
+
 SYMBOL_DIGITS_DEFAULT: int = int(os.getenv("SYMBOL_DIGITS_DEFAULT", "2"))
 
-# ============================================================================
-# ENVIRONMENT
-# ============================================================================
 TELEGRAM_BOT_TOKEN_ENV: str = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+
 TELEGRAM_CHAT_ID_ENV = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+# Active credentials for this run. main() sets these from env or from the
+# terminal prompt. _send_via_bot_api reads these, never the import-time
+# snapshot alone, so a prompted run actually sends.
+_ACTIVE_TOKEN: str = TELEGRAM_BOT_TOKEN_ENV
+_ACTIVE_CHAT: str = TELEGRAM_CHAT_ID_ENV
+
 LOG_BUFFER_SIZE: int = int(os.getenv("LOG_BUFFER_SIZE", "1000"))
+
 TOAST_BUFFER_SIZE: int = int(os.getenv("TOAST_BUFFER_SIZE", "500"))
 
 PUSH_ON_SIGNAL: bool = os.getenv("PUSH_ON_SIGNAL", "1").strip() in ("1", "true", "yes")
-PUSH_ON_EXECUTION: bool = os.getenv("PUSH_ON_EXECUTION", "1").strip() in ("1", "true", "yes")
-PUSH_ON_FVG: bool = os.getenv("PUSH_ON_FVG", "1").strip() in ("1", "true", "yes")
-PUSH_ON_CLOSE: bool = os.getenv("PUSH_ON_CLOSE", "1").strip() in ("1", "true", "yes")
-PUSH_DEDUP_WINDOW_MS: int = int(os.getenv("PUSH_DEDUP_WINDOW_MS", "800"))
 
+PUSH_ON_EXECUTION: bool = os.getenv("PUSH_ON_EXECUTION", "1").strip() in ("1", "true", "yes")
+
+PUSH_ON_FVG: bool = os.getenv("PUSH_ON_FVG", "1").strip() in ("1", "true", "yes")
+
+PUSH_ON_CLOSE: bool = os.getenv("PUSH_ON_CLOSE", "1").strip() in ("1", "true", "yes")
+
+PUSH_DEDUP_WINDOW_MS: int = int(os.getenv("PUSH_DEDUP_WINDOW_MS", "5000"))
 
 SYMBOL: str = os.getenv("SYMBOL", "BTC-USD").strip() or "BTC-USD"
-INTERVAL: str = "1m"
-UPDATE_INTERVAL: int = int(os.getenv("UPDATE_INTERVAL", "30"))
-# ============================================================================
-# ============================================================================
-# commands, callback buttons, Mini App initData, and every non-/health
-# bridge endpoint).
-#
-# Heroku control:
-#
-# Format: comma, space, or semicolon separated ints. Blank/unset = open bot.
-#
-# This gate is enforced in three places:
-#   1. _track_inbound_message() — every Telegram update passes through
-#      here before any handler runs. A disallowed user is silently
-#      dropped (no reply, no log line visible to them).
-#   2. _require_auth() — every non-/health HTTP bridge endpoint. A
-#      disallowed initData user receives HTTP 401.
-#   3. _require_auth() on the /handshake path — a disallowed user
-#      receives HTTP 403 instead of a session binding.
-# ============================================================================
 
-# ============================================================================
-# SYMBOL MAP — vFinal EXPANDED UNIVERSE
-# ============================================================================
+INTERVAL: str = "1m"
+
+UPDATE_INTERVAL: int = int(os.getenv("UPDATE_INTERVAL", "30"))
+
 SYMBOL_MAP = {
     "BTC-USD": "BTC-USD", "ETH-USD": "ETH-USD", "XRP-USD": "XRP-USD",
     "ADA-USD": "ADA-USD", "SOL-USD": "SOL-USD", "DOGE-USD": "DOGE-USD",
@@ -1094,52 +1046,39 @@ def _crypto_fallback(sym: str) -> List[str]:
     return [sym]
 
 SYMBOL_FALLBACKS: Dict[str, List[str]] = {}
+
 for _sym in SYMBOL_MAP:
     if _sym.endswith("-USD") and _sym != "USDT-USD" and _sym != "USDC-USD":
         SYMBOL_FALLBACKS[_sym] = _crypto_fallback(_sym)
     else:
         SYMBOL_FALLBACKS[_sym] = [_sym]
 
-
-# ============================================================================
-# LOG RING BUFFER
-# ============================================================================
 _LOG_BUFFER: deque = deque(maxlen=LOG_BUFFER_SIZE)
+
 _LOG_LOCK = threading.Lock()
 
-# ============================================================================
-# TOAST RING BUFFER
-# ============================================================================
 _TOAST_BUFFER_MAXLEN: int = TOAST_BUFFER_SIZE if TOAST_BUFFER_SIZE > 0 else 1
+
 _TOAST_BUFFER: deque = deque(maxlen=_TOAST_BUFFER_MAXLEN)
+
 _TOAST_LOCK = threading.Lock()
+
 _TOAST_SEQ: int = 0
+
 _TOAST_FIRST_AVAILABLE_SEQ: int = 0
 
 _PUSH_DEDUP_LOCK = threading.Lock()
+
 _PUSH_DEDUP: Dict[str, float] = {}
 
-# ============================================================================
-# D-HARD-2: ENGINE LOCK
-# ============================================================================
 _ENGINE_LOCK = threading.RLock()
 
-# ============================================================================
-# E-7: BOUNDED PUSH DISPATCH QUEUE
-# ============================================================================
 _PUSH_QUEUE: "queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]" = queue.Queue(maxsize=512)
+
 _PUSH_WORKER_STARTED: bool = False
+
 _PUSH_WORKER_LOCK = threading.Lock()
 
-
-# ============================================================================
-# DIRECT FEED — NO RELAY (replaces Cloudflare Worker aei-relay)
-# Same provider order as the Worker, called directly from this process:
-#   Crypto:          Kraken -> Binance -> CoinGecko -> Yahoo
-#   Equities/Futures: Stooq -> Yahoo
-#   Forex/Indices:   Yahoo only
-# Yahoo is the universal fallback: it accepts BTC-USD, AAPL, GC=F, EURUSD=X, ^GSPC.
-# ============================================================================
 def _http_json(url, timeout=12):
     req = urllib.request.Request(url, headers={"Accept": "application/json", "User-Agent": "AEI-PushOnly/1.0"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -1258,7 +1197,9 @@ def _fetch_yahoo(symbol, kind, interval="1m", limit="200"):
     return bars[-int(limit or 200):]
 
 def _is_crypto(symbol): return symbol.endswith("-USD") and not symbol.startswith("USDT")
+
 def _is_futures(symbol): return symbol.endswith("=F")
+
 def _is_fx_or_index(symbol): return symbol.endswith("=X") or symbol.startswith("^")
 
 class FeedClient:
@@ -1339,685 +1280,19 @@ class FeedClient:
         d = self._get("price")
         return {"active_symbol": self.active_symbol(), "primary_symbol": self.symbol, "chain": list(self._chain), "empty": (d is None or d.get("close") is None), "failure_count": self._failure_count, "provider": self._last_provider, "last_volume": str(self._last_volume), "relay": None}
 
+# (logging setup moved to after _RingHandler definition - see below)
 
-def _push_dedup_key(kind: str, payload: Dict[str, Any]) -> str:
-    if kind == "signal":
-        return "signal:%s:%s:%s" % (payload.get("type"), payload.get("h"), payload.get("tick"))
-    if kind == "execution":
-        return "execution:%s:%s:%s:%s" % (payload.get("event"), payload.get("side"), payload.get("ticket"), payload.get("tick"))
-    if kind == "fvg":
-        return "fvg:%s:%s:%s" % (payload.get("action"), payload.get("type"), payload.get("idx"))
-    if kind == "alert":
-        # C-A2: alert sub-kind keys the dedup. A Sin. at tick N and a
-        # Sine. at tick N are distinct logical events (different branch
-        # of the edge-case resolution), so the sub-kind is part of the key.
-        return "alert:%s:%s:%s:%s" % (payload.get("sub"), payload.get("price"), payload.get("h"), payload.get("tick"))
-    return kind + ":" + str(payload.get("tick", ""))
 
-def _push_dedup_allow(key: str) -> bool:
-    now = time.monotonic() * 1000.0
-    with _PUSH_DEDUP_LOCK:
-        last = _PUSH_DEDUP.get(key)
-        if last is not None and (now - last) < PUSH_DEDUP_WINDOW_MS:
-            return False
-        _PUSH_DEDUP[key] = now
-        cutoff = now - 60000.0
-        for k in list(_PUSH_DEDUP.keys()):
-            if _PUSH_DEDUP[k] < cutoff:
-                del _PUSH_DEDUP[k]
-    return True
-
-class _RingHandler(logging.Handler):
-    def emit(self, record):
-        try:
-            msg = self.format(record)
-            with _LOG_LOCK:
-                _LOG_BUFFER.append({
-                    "ts": datetime.fromtimestamp(record.created).isoformat(),
-                    "level": record.levelname.lower(),
-                    "msg": msg,
-                })
-        except Exception:
-            pass
-
-logging.basicConfig(
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
-)
-logger = logging.getLogger(__name__)
-_ring_handler = _RingHandler()
-logger.addHandler(_ring_handler)
-logger.propagate = False
-
-_telegram_ext_logger = logging.getLogger("telegram.ext")
-_telegram_ext_logger.addHandler(_ring_handler)
-_telegram_ext_logger.setLevel(logging.INFO)
-_telegram_ext_logger.propagate = False
-
-# ============================================================================
-# E-1 + E-6 + E-12 + C-2 + C-A2: TOAST EMISSION + TELEGRAM PUSH (THREADED AS REPLY)
-# ============================================================================
-def _format_push_message(kind: str, payload: Dict[str, Any]) -> Optional[str]:
-    if kind == "signal" and not PUSH_ON_SIGNAL:
-        return None
-    if kind == "execution" and not PUSH_ON_EXECUTION:
-        return None
-    if kind == "fvg" and not PUSH_ON_FVG:
-        return None
-    if kind == "close" and not PUSH_ON_CLOSE:
-        return None
-    # C-A2: alerts are signal-class events (they fire on the same signal
-    # path as the Long/Short/Sin./Sine. Alerts in the FF's OnTick), so
-    # they reuse the PUSH_ON_SIGNAL gate.
-    if kind == "alert" and not PUSH_ON_SIGNAL:
-        return None
-    if kind == "signal":
-        direction = payload.get("type", "NEUTRAL")
-        arrow = "📈" if direction == "BUY" else ("📉" if direction == "SELL" else "⚪")
-        dir_cs = _cs(direction)
-        return (
-            f"🎯 *ÆEA 𝒮_signal* {arrow}\n"
-            f"*Type:* {_md_escape(dir_cs)}\n"
-            f"*Price:* `{_md_escape(payload.get('price'))}`\n"
-            f"*m/n:* {_md_escape(payload.get('m'))}/{_md_escape(payload.get('n'))} @ h={_md_escape(payload.get('h'))}\n"
-            f"*ℛ_regime:* {_md_escape(payload.get('regime', '—'))}\n"
-            f"*Tick:* {_md_escape(payload.get('tick', '—'))}\n"
-            f"💎 Natalia Tanyatia"
-        )
-    if kind == "execution":
-        event = payload.get("event", "EXEC")
-        emoji_map = {
-            "Bull": "🐂", "Bear": "🐻", "Whisky": "🥃", "Wine": "🍷",
-            "Watter": "💧", "Blood": "🩸", "Hawk": "🦅", "Dove": "🕊️",
-            "Diamond": "🔷", "Ruby": "🔻", "Top": "▲", "Bott": "▼",
-            "A": "🅰️", "B": "🅱️", "ManualOrder": "📝", "ManualClose": "✂️",
-            "ManualOpen": "➕", "Pending": "⏳",
-        }
-        emoji = emoji_map.get(event, "⚡")
-        cs_event = _cs_exec(event)
-        side = payload.get("side", "NONE")
-        ticket = payload.get("ticket", -1)
-        ticket_str = f"#{ticket}" if ticket != -1 else "—"
-        reason = payload.get("reason", "")
-        reason_str = f"\n*Reason:* {_md_escape(reason)}" if reason else ""
-        return (
-            f"{emoji} *ÆEA ℰ_exec: {_md_escape(cs_event)}*\n"
-            f"*Side:* {_md_escape(_cs(side))}\n"
-            f"*Ticket:* {_md_escape(ticket_str)}\n"
-            f"*Price:* `{_md_escape(payload.get('price'))}`\n"
-            f"*Tick:* {_md_escape(payload.get('tick', '—'))}{reason_str}\n"
-            f"💎 Natalia Tanyatia"
-        )
-    if kind == "fvg":
-        action = payload.get("action", "commit")
-        fvg_type = payload.get("type", "top")
-        arrow = "▲" if fvg_type == "top" else "▼"
-        return (
-            f"📐 *ÆEA ℱ_VG {_md_escape(action.upper())}*\n"
-            f"*Type:* {arrow} {_md_escape(fvg_type)}\n"
-            f"*Price:* `{_md_escape(payload.get('price'))}`\n"
-            f"*Idx:* {_md_escape(payload.get('idx', '—'))}\n"
-            f"💎 Natalia Tanyatia"
-        )
-    if kind == "alert":
-        sub = payload.get("sub", "alert")
-        cs_sub = _cs_alert(sub)
-        emoji = "🔵" if sub == "long" else ("🔴" if sub == "short" else "🎯")
-        body_lines = []
-        body_lines.append(f"*Kind:* {_md_escape(cs_sub)}")
-        if payload.get("price") is not None:
-            body_lines.append(f"*Price:* `{_md_escape(payload.get('price'))}`")
-        if sub in ("sin", "sine"):
-            body_lines.append(f"*O:* {_md_escape(payload.get('O', payload.get('o', '—')))}")
-            body_lines.append(f"*𝒞:* {_md_escape(_cs(payload.get('C')))}")
-            body_lines.append(f"*𝒸:* {_md_escape(_cs(payload.get('c')))}")
-        body_lines.append(f"*Tick:* {_md_escape(payload.get('tick', '—'))}")
-        return (
-            f"{emoji} *ÆEA {_md_escape(cs_sub)}*\n"
-            + "\n".join(body_lines)
-            + "\n💎 Natalia Tanyatia"
-        )
-    return None
-
-def _push_worker_loop() -> None:
-    while True:
-        item = _PUSH_QUEUE.get()
-        try:
-            if item is None:
-                break
-            kind, payload = item
-            _telegram_push(kind, payload)
-        except Exception as e:
-            logger.warning(f"📲 Push worker error: {e}")
-        finally:
-            try:
-                _PUSH_QUEUE.task_done()
-            except Exception:
-                pass
-
-def _ensure_push_worker() -> None:
-    global _PUSH_WORKER_STARTED
-    if _PUSH_WORKER_STARTED:
-        return
-    with _PUSH_WORKER_LOCK:
-        if _PUSH_WORKER_STARTED:
-            return
-        t = threading.Thread(target=_push_worker_loop, name="aei-push-worker", daemon=True)
-        t.start()
-        _PUSH_WORKER_STARTED = True
-
-def _emit_toast(kind: str, payload: Dict[str, Any]) -> int:
-    global _TOAST_SEQ, _TOAST_FIRST_AVAILABLE_SEQ, _TOAST_BUFFER
-    with _TOAST_LOCK:
-        maxlen = _TOAST_BUFFER.maxlen
-        if maxlen is None or maxlen <= 0:
-            _TOAST_BUFFER = deque(maxlen=1)
-        was_full = (len(_TOAST_BUFFER) >= _TOAST_BUFFER.maxlen)
-        _TOAST_SEQ += 1
-        seq = _TOAST_SEQ
-        entry = dict(payload)
-        entry["kind"] = kind
-        entry["seq"] = seq
-        if "ts" not in entry:
-            entry["ts"] = datetime.now().isoformat()
-        _TOAST_BUFFER.append(entry)
-        if was_full and len(_TOAST_BUFFER) > 0:
-            _TOAST_FIRST_AVAILABLE_SEQ = _TOAST_BUFFER[0].get("seq", _TOAST_SEQ)
-        elif _TOAST_FIRST_AVAILABLE_SEQ == 0 and len(_TOAST_BUFFER) > 0:
-            _TOAST_FIRST_AVAILABLE_SEQ = _TOAST_BUFFER[0].get("seq", seq)
-    try:
-        _ensure_push_worker()
-        try:
-            _PUSH_QUEUE.put_nowait((kind, entry))
-        except queue.Full:
-            dropped = False
-            try:
-                _PUSH_QUEUE.get_nowait()
-                _PUSH_QUEUE.task_done()
-                dropped = True
-            except Exception:
-                pass
-            try:
-                _PUSH_QUEUE.put_nowait((kind, entry))
-            except Exception as e:
-                logger.warning(f"📲 Push queue full; dropped toast kind={kind} seq={seq} (evicted_oldest={dropped}): {e}")
-    except Exception as e:
-        logger.warning(f"📲 Push dispatch failed: {e}")
-    return seq
-
-# ============================================================================
-# C-A1: ALERT EMISSION
-# ============================================================================
-# The FF emits Alert(...) at every execution subblock and at every edge
-# case. The three families are:
-#   (a) The Long/Short alerts inside the `if(signal != 0)` block:
-#       Alert("Long:", price) and Alert("Short:", price).
-#   (b) The Diamond/Ruby header alerts at the top of each toll/count
-#       subblock: Alert("🔷", "Diamond", fg) and Alert("🔻", "Ruby", fg).
-#   (c) The Sin./Sine. edge-case alerts inside the OnGaurd(-1) block.
-#
-# Family (a) is emitted as a "long" or "short" alert toast.
-# Family (b) is already emitted as an execution toast; the CS glyph is
-# 𝒟_Diamond / ℛ_Ruby. The header fires BEFORE the body's own execution
-# toast so the user sees the branch label, then the body event.
-# Family (c) is emitted as a "sin" or "sine" alert toast.
-#
-# All three reuse the PUSH_ON_SIGNAL gate (they are signal-path events).
-# The CS glyphs are 𝒮_Long / 𝒮_Short / 𝒮_sin / 𝒮_sine.
-# ============================================================================
-def _emit_alert(sub: str, payload: Dict[str, Any]) -> int:
-    body = dict(payload)
-    body["sub"] = sub
-    return _emit_toast("alert", body)
-
-# ============================================================================
-# DATACLASSES
-# ============================================================================
-@dataclass
-class PriceData:
-    bid: Decimal = Decimal('0.0')
-    ask: Decimal = Decimal('0.0')
-    close: Decimal = Decimal('0.0')
-    open: Decimal = Decimal('0.0')
-    high: Decimal = Decimal('0.0')
-    low: Decimal = Decimal('0.0')
-    volume: Decimal = Decimal('0.0')
-    timestamp: datetime = field(default_factory=datetime.now)
-    provider: str = ""
-
-    @property
-    def spread(self) -> Decimal:
-        return self.ask - self.bid
-
-@dataclass
-class IndicatorState:
-    adx: Decimal = Decimal('50.0')
-    stochastic: Decimal = Decimal('50.0')
-    rvi: Decimal = Decimal('50.0')
-    ac: Decimal = Decimal('50.0')
-    force: Decimal = Decimal('50.0')
-    obv: Decimal = Decimal('50.0')
-    ad: Decimal = Decimal('50.0')
-    mfi: Decimal = Decimal('50.0')
-    momentum: Decimal = Decimal('50.0')
-    dem: Decimal = Decimal('50.0')
-    wpr: Decimal = Decimal('50.0')
-    cci: Decimal = Decimal('50.0')
-    rsi: Decimal = Decimal('50.0')
-    ihk_kijun: Decimal = Decimal('50.0')
-    ihk_tenkan: Decimal = Decimal('50.0')
-
-@dataclass
-class Order:
-    ticket: int
-    side: str
-    entry: Decimal
-    sl: Decimal = Decimal('0.0')
-    tp: Decimal = Decimal('0.0')
-    lot: Decimal = Decimal('0.01')
-    opened_at: datetime = field(default_factory=datetime.now)
-    closed_at: Optional[datetime] = None
-    close_price: Optional[Decimal] = None
-
-    def pnl(self, current_price: Decimal) -> Decimal:
-        if self.side == 'BUY':
-            return (current_price - self.entry) * self.lot * Decimal('100000')
-        else:
-            return (self.entry - current_price) * self.lot * Decimal('100000')
-
-@dataclass
-class AEI_CoreState:
-    KC: bool = True
-    invert: bool = True
-    tag: int = -1
-    prime: int = -1
-    dime: int = -1
-    mem: int = -1
-    tick: int = 0
-    y: int = Y_START
-    signal: Decimal = Decimal('0.0')
-    signature: bool = False
-    tick_tock: bool = False
-    FG: bool = False
-    GF: bool = False
-    Buy: int = -1
-    Sell: int = -1
-    A: bool = True
-    B: bool = True
-    a: bool = True
-    b: bool = True
-    ab: bool = False
-    ba: bool = True
-    u: bool = False
-    v: bool = False
-    lOrder_id: int = -1
-    kOrder_id: int = -1
-    D: Decimal = Decimal('0.0')
-    E: Decimal = Decimal('0.0')
-    p: Decimal = Decimal('0.0')
-    q: Decimal = Decimal('0.0')
-    K: bool = False
-    C: bool = True
-    c: bool = True
-    iC: bool = True
-    jC: bool = True
-    Cc: bool = True
-    cC: bool = True
-    safety: bool = False
-    Z: int = Y_START + 1
-    z: int = Y_START + 1
-    O: int = Y_START + 1
-    o: int = Y_START + 1
-    r: int = 0
-    W: int = Y_START + 1
-    w: int = Y_START + 1
-    I: int = 0
-    iI: int = 0
-    J: int = 0
-    iJ: int = 0
-    ij: int = 0
-    h: int = 0
-    iZ: int = Y_START + 1
-    iz: int = Y_START + 1
-    iW: int = Y_START + 1
-    iw: int = Y_START + 1
-    iO: int = Y_START + 1
-    io: int = Y_START + 1
-    ir: int = 0
-    count: int = 0
-    toll: int = 0
-    tally: str = "   "
-    m: int = 0
-    n: int = 0
-    authoritative_m: int = 0
-    authoritative_n: int = 0
-    authoritative_h: int = -1
-    m_now: int = 0
-    n_now: int = 0
-    lPass: Decimal = Decimal('0.0')
-    ilPass: Decimal = Decimal('0.0')
-    kPass: Decimal = Decimal('0.0')
-    ikPass: Decimal = Decimal('0.0')
-    Premium: List[Decimal] = field(default_factory=lambda: [Decimal('0.0')] * (X_PERIOD - Y_START))
-    Discount: List[Decimal] = field(default_factory=lambda: [Decimal('0.0')] * (X_PERIOD - Y_START))
-    HH: List[Decimal] = field(default_factory=lambda: [Decimal('0.0')] * (X_PERIOD - Y_START))
-    LL: List[Decimal] = field(default_factory=lambda: [Decimal('0.0')] * (X_PERIOD - Y_START))
-    k: List[bool] = field(default_factory=lambda: [False] * (X_PERIOD - Y_START))
-    l: List[bool] = field(default_factory=lambda: [False] * (X_PERIOD - Y_START))
-    U: List[bool] = field(default_factory=list)
-    R: bool = True
-    Regime: List[str] = field(default_factory=lambda: ["sRange"] * (X_PERIOD - Y_START))
-    iA: List[List[Decimal]] = field(default_factory=lambda: [[Decimal('50.0')] * (X_PERIOD - Y_START) for _ in range(13)])
-    cA: List[List[Decimal]] = field(default_factory=lambda: [[Decimal('50.0')] * (X_PERIOD - Y_START) for _ in range(13)])
-    kA: List[List[Decimal]] = field(default_factory=lambda: [[Decimal('50.0')] * (X_PERIOD - Y_START) for _ in range(13)])
-    lA: List[List[Decimal]] = field(default_factory=lambda: [[Decimal('50.0')] * (X_PERIOD - Y_START) for _ in range(13)])
-    IHKk: List[Decimal] = field(default_factory=list)
-    IHKt: List[Decimal] = field(default_factory=list)
-    RSI: List[Decimal] = field(default_factory=list)
-    CCI: List[Decimal] = field(default_factory=list)
-    MOM: List[Decimal] = field(default_factory=list)
-    AD: List[Decimal] = field(default_factory=list)
-    OBV: List[Decimal] = field(default_factory=list)
-    Force: List[Decimal] = field(default_factory=list)
-    MFI: List[Decimal] = field(default_factory=list)
-    DeM: List[Decimal] = field(default_factory=list)
-    RVIm: List[Decimal] = field(default_factory=list)
-    AC: List[Decimal] = field(default_factory=list)
-    StdDev: List[Decimal] = field(default_factory=list)
-    ATR: List[Decimal] = field(default_factory=list)
-    ADX: List[Decimal] = field(default_factory=list)
-    Suply: Decimal = Decimal('0.0')
-    iSuply: Decimal = Decimal('0.0')
-    Demand: Decimal = Decimal('0.0')
-    iDemand: Decimal = Decimal('0.0')
-    Sale: Decimal = Decimal('0.0')
-    iSale: Decimal = Decimal('0.0')
-    Stock: Decimal = Decimal('0.0')
-    iStock: Decimal = Decimal('0.0')
-    iStdDev: Decimal = Decimal('50.0')
-    iATR: Decimal = Decimal('50.0')
-    iIHKk: Decimal = Decimal('50.0')
-    iIHKt: Decimal = Decimal('50.0')
-    FVG: int = -1
-    BL: List[Decimal] = field(default_factory=list)
-    BL_type: List[str] = field(default_factory=list)
-    bottomLine: str = "   "
-    bL: str = "   "
-    S: int = X_PERIOD
-    T: int = X_PERIOD
-    X_scan: int = Y_START
-    Y_scan: int = Y_START
-    t: Optional[datetime] = None
-    iopen: Decimal = Decimal('0.0')
-    iPrice: Decimal = Decimal('0.0')
-    iH: Decimal = Decimal('0.0')
-    iL: Decimal = Decimal('0.0')
-    price: Decimal = Decimal('0.0')
-    Price: Decimal = Decimal('0.0')
-    open: Decimal = Decimal('0.0')
-    chat_id: Optional[int] = None
-    webapp_user_id: Optional[int] = None
-    webapp_username: Optional[str] = None
-    webapp_verified: bool = False
-    webapp_last_seen: Optional[datetime] = None
-
-    trailing_stop_active: bool = False
-    trailing_stop_price: Decimal = Decimal('0.0')
-    trailing_take_profit: Decimal = Decimal('0.0')
-    on_track_runs: int = 0
-    on_stand_runs: int = 0
-    has_open_long: bool = False
-    has_open_short: bool = False
-    trailing_stop_entry: Decimal = Decimal('0.0')
-    trailing_stop_side: str = ""
-
-    last_kronecker_m: int = 0
-    last_kronecker_n: int = 0
-    last_kronecker_h: int = -1
-    fvg_anchor_map: Dict[int, Dict[str, Any]] = field(default_factory=dict)
-    _raw_price_missing: bool = False
-
-    signal_history: List[Dict[str, Any]] = field(default_factory=list)
-    max_signal_history: int = 100
-    last_signal_at: Optional[str] = None
-    bar_close_count: int = 0
-
-    execution_fired: bool = False
-
-    projection_path: List[Dict[str, Any]] = field(default_factory=list)
-    projection_meta: Dict[str, Any] = field(default_factory=dict)
-    projection_computed_at: Optional[str] = None
-    projection_trigger: str = ""
-
-    last_provider: str = ""
-    last_volume: Decimal = Decimal('0.0')
-
-    last_inbound_message_id: Optional[int] = None
-
-# ============================================================================
-# INDICATOR NAME CONSTANT (CS-translated for user-facing display)
-# ============================================================================
 INDICATOR_NAMES = [
     "ADX", "Stochastic", "RVI", "AC", "Force", "OBV", "AD",
     "MFI", "Momentum", "DeMarker", "WPR", "CCI", "RSI"
 ]
+
 INDICATOR_NAMES_CS = [
     "𝒜[0]", "𝒜[1]", "𝒜[2]", "𝒜[3]", "𝒜[4]", "𝒜[5]", "𝒜[6]",
     "𝒜[7]", "𝒜[8]", "𝒜[9]", "𝒜[10]", "𝒜[11]", "𝒜[12]",
 ]
 
-# ============================================================================
-# MODULE-LEVEL INDICATOR HELPERS — MQL4 PARITY
-# ============================================================================
-def sma(data: List[Decimal], period: int) -> Decimal:
-    if len(data) < period or period <= 0:
-        return Decimal('0.0')
-    total = sum(data[-period:], Decimal('0.0'))
-    return total / Decimal(period)
-
-def ema(data: List[Decimal], period: int) -> Decimal:
-    if len(data) < period or period <= 0:
-        return sma(data, period)
-    alpha = Decimal('2.0') / (Decimal(period) + Decimal('1.0'))
-    if len(data) > 1:
-        return alpha * data[-1] + (Decimal('1.0') - alpha) * ema(data[:-1], period)
-    return data[-1]
-
-def rsi(data: List[Decimal], period: int = 14) -> Decimal:
-    if len(data) < period + 1 or period <= 0:
-        return Decimal('50.0')
-    gains = Decimal('0.0')
-    losses = Decimal('0.0')
-    for i in range(period):
-        diff = data[i + 1] - data[i]
-        if diff >= Decimal('0.0'):
-            gains += diff
-        else:
-            losses -= diff
-    avg_gain = gains / Decimal(period)
-    avg_loss = losses / Decimal(period)
-    for i in range(period + 1, len(data)):
-        diff = data[i] - data[i - 1]
-        gain = diff if diff > Decimal('0.0') else Decimal('0.0')
-        loss = -diff if diff < Decimal('0.0') else Decimal('0.0')
-        avg_gain = (avg_gain * Decimal(period - 1) + gain) / Decimal(period)
-        avg_loss = (avg_loss * Decimal(period - 1) + loss) / Decimal(period)
-    if avg_loss == Decimal('0.0'):
-        return Decimal('100.0')
-    rs = avg_gain / avg_loss
-    return Decimal('100.0') - (Decimal('100.0') / (Decimal('1.0') + rs))
-
-def stochastic(high, low, close, k_period=14, d_period=3, slowing=1):
-    if slowing < 1:
-        slowing = 1
-    if len(close) < k_period + slowing - 1 or k_period <= 0:
-        return Decimal('50.0'), Decimal('50.0')
-    raw_k_series = []
-    for i in range(slowing):
-        if len(close) < k_period + i:
-            continue
-        h_i = max(high[-(k_period + i):-i]) if i > 0 else max(high[-k_period:])
-        l_i = min(low[-(k_period + i):-i]) if i > 0 else min(low[-k_period:])
-        r_i = h_i - l_i
-        if r_i == Decimal('0.0'):
-            raw_k_series.append(Decimal('50.0'))
-        else:
-            c_i = close[-1 - i]
-            raw_k_series.append(Decimal('100.0') * (c_i - l_i) / r_i)
-    if not raw_k_series:
-        return Decimal('50.0'), Decimal('50.0')
-    fast_k = sum(raw_k_series) / Decimal(len(raw_k_series))
-    d_series = []
-    for i in range(d_period):
-        if i == 0:
-            d_series.append(fast_k)
-        else:
-            if len(close) < k_period + slowing - 1 + i:
-                d_series.append(fast_k)
-                continue
-            raw_k_i = []
-            for j in range(slowing):
-                idx = -1 - i - j
-                if abs(idx) > len(close) - k_period:
-                    continue
-                h_i = max(high[idx - k_period + 1:idx + 1]) if idx < -1 else max(high[-k_period:])
-                l_i = min(low[idx - k_period + 1:idx + 1]) if idx < -1 else min(low[-k_period:])
-                r_i = h_i - l_i
-                if r_i == Decimal('0.0'):
-                    raw_k_i.append(Decimal('50.0'))
-                else:
-                    raw_k_i.append(Decimal('100.0') * (close[idx] - l_i) / r_i)
-            if raw_k_i:
-                d_series.append(sum(raw_k_i) / Decimal(len(raw_k_i)))
-            else:
-                d_series.append(fast_k)
-    d = sum(d_series) / Decimal(len(d_series)) if d_series else fast_k
-    return fast_k, d
-
-def bollinger_bands(close, period=20, dev=Decimal('2.0')):
-    if len(close) < period or period <= 0:
-        return Decimal('0.0'), Decimal('0.0'), Decimal('0.0')
-    mid = sma(close, period)
-    variance = sum((x - mid) ** 2 for x in close[-period:]) / Decimal(period)
-    std = variance.sqrt() if variance > Decimal('0.0') else Decimal('0.0')
-    upper = mid + dev * std
-    lower = mid - dev * std
-    return upper, mid, lower
-
-def true_range(high, low, close, i):
-    if i + 1 >= len(close):
-        return high[i] - low[i]
-    tr1 = high[i] - low[i]
-    tr2 = abs(high[i] - close[i + 1])
-    tr3 = abs(low[i] - close[i + 1])
-    return max(tr1, tr2, tr3)
-
-def atr(high, low, close, period=14):
-    if len(close) < period + 1 or period <= 0:
-        return Decimal('0.0')
-    trs = []
-    for i in range(period):
-        trs.append(true_range(high, low, close, i))
-    return sum(trs) / Decimal(period)
-
-def stddev(data, period):
-    if len(data) < period or period <= 0:
-        return Decimal('0.0')
-    mean = sum(data[-period:]) / Decimal(period)
-    variance = sum((x - mean) ** 2 for x in data[-period:]) / Decimal(period)
-    return variance.sqrt() if variance > Decimal('0.0') else Decimal('0.0')
-
-def ichimoku(high, low, close, t_period: int, k_period: int, j_period: int):
-    if len(close) < j_period or j_period <= 0 or k_period <= 0 or t_period <= 0:
-        return {"tenkan": Decimal('50.0'), "kijun": Decimal('50.0'),
-                "senkou_a": Decimal('50.0'), "senkou_b": Decimal('50.0')}
-    tenkan = (max(high[-t_period:]) + min(low[-t_period:])) / Decimal('2.0')
-    kijun = (max(high[-k_period:]) + min(low[-k_period:])) / Decimal('2.0')
-    senkou_a = (tenkan + kijun) / Decimal('2.0')
-    senkou_b = (max(high[-j_period:]) + min(low[-j_period:])) / Decimal('2.0')
-    return {"tenkan": tenkan, "kijun": kijun, "senkou_a": senkou_a, "senkou_b": senkou_b}
-
-def to_decimal(value):
-    try:
-        if isinstance(value, Decimal):
-            return value
-        return Decimal(str(value))
-    except Exception:
-        return Decimal('0.0')
-
-# ============================================================================
-# M-1: SYMBOL POINT-SIZE
-# ============================================================================
-def symbol_point(symbol: str) -> Decimal:
-    digits = _symbol_digits(symbol)
-    return Decimal(10) ** Decimal(-digits)
-
-def _symbol_digits(symbol: str) -> int:
-    try:
-        import MetaTrader5 as _mt5  # type: ignore
-        info = _mt5.symbol_info(symbol)
-        if info is not None and hasattr(info, "digits"):
-            return int(info.digits)
-    except Exception:
-        pass
-    if symbol in SYMBOL_DIGITS:
-        return SYMBOL_DIGITS[symbol]
-    for canonical, chain in SYMBOL_FALLBACKS.items():
-        if symbol in chain:
-            return SYMBOL_DIGITS.get(canonical, SYMBOL_DIGITS_DEFAULT)
-    return SYMBOL_DIGITS_DEFAULT
-
-# ============================================================================
-# TELEGRAM WEB APP AUTHENTICATION
-# ============================================================================
-    if not init_data or not bot_token:
-        return None
-    try:
-        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
-    except Exception:
-        return None
-    received_hash = parsed.pop("hash", None)
-    if not received_hash:
-        return None
-    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
-    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
-    expected_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected_hash, received_hash):
-        return None
-    auth_date_raw = parsed.get("auth_date")
-    if auth_date_raw is not None:
-        try:
-            auth_age = time.time() - int(auth_date_raw)
-            if auth_age > max_age_seconds or auth_age < -300:
-                return None
-        except (ValueError, TypeError):
-            return None
-    user_json = parsed.get("user")
-    user_obj: Optional[Dict[str, Any]] = None
-    if user_json:
-        try:
-            user_obj = json.loads(user_json)
-        except Exception:
-            user_obj = None
-    return {
-        "user": user_obj,
-        "auth_date": int(auth_date_raw) if auth_date_raw else None,
-        "raw": parsed,
-    }
-
-    raw_init = handler.headers.get("X-Telegram-Init-Data", "").strip()
-    if not raw_init:
-        auth_hdr = handler.headers.get("Authorization", "").strip()
-        if auth_hdr.lower().startswith("tma "):
-            raw_init = auth_hdr[4:].strip()
-    if not raw_init:
-        return (None, None, False)
-    if not verified or not verified.get("user"):
-        return (None, None, False)
-    u = verified["user"] or {}
-    return (u.get("id"), u.get("username"), True)
-
-
 def _push_dedup_key(kind: str, payload: Dict[str, Any]) -> str:
     if kind == "signal":
         return "signal:%s:%s:%s" % (payload.get("type"), payload.get("h"), payload.get("tick"))
@@ -2060,21 +1335,22 @@ class _RingHandler(logging.Handler):
 
 logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    level=logging.INFO
+    level=logging.INFO,
+    stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
 _ring_handler = _RingHandler()
 logger.addHandler(_ring_handler)
+# FIX (audit P0): the old code attached ONLY the ring handler and set
+# propagate=False, so basicConfig's console handler was unreachable
+# and every logger.info/error went nowhere. Attach an explicit console
+# handler to this logger so `python3 main.py` always prints.
+_console_handler = logging.StreamHandler(sys.stdout)
+_console_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+logger.addHandler(_console_handler)
+logger.setLevel(logging.INFO)
 logger.propagate = False
 
-_telegram_ext_logger = logging.getLogger("telegram.ext")
-_telegram_ext_logger.addHandler(_ring_handler)
-_telegram_ext_logger.setLevel(logging.INFO)
-_telegram_ext_logger.propagate = False
-
-# ============================================================================
-# E-1 + E-6 + E-12 + C-2 + C-A2: TOAST EMISSION + TELEGRAM PUSH (THREADED AS REPLY)
-# ============================================================================
 def _format_push_message(kind: str, payload: Dict[str, Any]) -> Optional[str]:
     if kind == "signal" and not PUSH_ON_SIGNAL:
         return None
@@ -2159,8 +1435,8 @@ def _format_push_message(kind: str, payload: Dict[str, Any]) -> Optional[str]:
 
 def _send_via_bot_api(text: str) -> bool:
     """Push-only Telegram send. One POST to Bot API. No polling, no webhook, no getUpdates."""
-    token = TELEGRAM_BOT_TOKEN_ENV
-    chat = TELEGRAM_CHAT_ID_ENV
+    token = _ACTIVE_TOKEN or TELEGRAM_BOT_TOKEN_ENV
+    chat = _ACTIVE_CHAT or TELEGRAM_CHAT_ID_ENV
     if not token or not chat:
         logger.warning("📲 Push skipped: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set")
         return False
@@ -2255,35 +1531,11 @@ def _emit_toast(kind: str, payload: Dict[str, Any]) -> int:
         logger.warning(f"📲 Push dispatch failed: {e}")
     return seq
 
-# ============================================================================
-# C-A1: ALERT EMISSION
-# ============================================================================
-# The FF emits Alert(...) at every execution subblock and at every edge
-# case. The three families are:
-#   (a) The Long/Short alerts inside the `if(signal != 0)` block:
-#       Alert("Long:", price) and Alert("Short:", price).
-#   (b) The Diamond/Ruby header alerts at the top of each toll/count
-#       subblock: Alert("🔷", "Diamond", fg) and Alert("🔻", "Ruby", fg).
-#   (c) The Sin./Sine. edge-case alerts inside the OnGaurd(-1) block.
-#
-# Family (a) is emitted as a "long" or "short" alert toast.
-# Family (b) is already emitted as an execution toast; the CS glyph is
-# 𝒟_Diamond / ℛ_Ruby. The header fires BEFORE the body's own execution
-# toast so the user sees the branch label, then the body event.
-# Family (c) is emitted as a "sin" or "sine" alert toast.
-#
-# All three reuse the PUSH_ON_SIGNAL gate (they are signal-path events).
-# The CS glyphs are 𝒮_Long / 𝒮_Short / 𝒮_sin / 𝒮_sine.
-# ============================================================================
 def _emit_alert(sub: str, payload: Dict[str, Any]) -> int:
     body = dict(payload)
     body["sub"] = sub
     return _emit_toast("alert", body)
 
-
-# ============================================================================
-# DATACLASSES
-# ============================================================================
 @dataclass
 class PriceData:
     bid: Decimal = Decimal('0.0')
@@ -2467,10 +1719,6 @@ class AEI_CoreState:
     Price: Decimal = Decimal('0.0')
     open: Decimal = Decimal('0.0')
     chat_id: Optional[int] = None
-    webapp_user_id: Optional[int] = None
-    webapp_username: Optional[str] = None
-    webapp_verified: bool = False
-    webapp_last_seen: Optional[datetime] = None
 
     trailing_stop_active: bool = False
     trailing_stop_price: Decimal = Decimal('0.0')
@@ -2505,21 +1753,6 @@ class AEI_CoreState:
 
     last_inbound_message_id: Optional[int] = None
 
-# ============================================================================
-# INDICATOR NAME CONSTANT (CS-translated for user-facing display)
-# ============================================================================
-INDICATOR_NAMES = [
-    "ADX", "Stochastic", "RVI", "AC", "Force", "OBV", "AD",
-    "MFI", "Momentum", "DeMarker", "WPR", "CCI", "RSI"
-]
-INDICATOR_NAMES_CS = [
-    "𝒜[0]", "𝒜[1]", "𝒜[2]", "𝒜[3]", "𝒜[4]", "𝒜[5]", "𝒜[6]",
-    "𝒜[7]", "𝒜[8]", "𝒜[9]", "𝒜[10]", "𝒜[11]", "𝒜[12]",
-]
-
-# ============================================================================
-# MODULE-LEVEL INDICATOR HELPERS — MQL4 PARITY
-# ============================================================================
 def sma(data: List[Decimal], period: int) -> Decimal:
     if len(data) < period or period <= 0:
         return Decimal('0.0')
@@ -2656,9 +1889,6 @@ def to_decimal(value):
     except Exception:
         return Decimal('0.0')
 
-# ============================================================================
-# M-1: SYMBOL POINT-SIZE
-# ============================================================================
 def symbol_point(symbol: str) -> Decimal:
     digits = _symbol_digits(symbol)
     return Decimal(10) ** Decimal(-digits)
@@ -2679,608 +1909,7 @@ def _symbol_digits(symbol: str) -> int:
     return SYMBOL_DIGITS_DEFAULT
 
 # ============================================================================
-# TELEGRAM WEB APP AUTHENTICATION
-# ============================================================================
-    if not init_data or not bot_token:
-        return None
-    try:
-        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
-    except Exception:
-        return None
-    received_hash = parsed.pop("hash", None)
-    if not received_hash:
-        return None
-    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
-    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
-    expected_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected_hash, received_hash):
-        return None
-    auth_date_raw = parsed.get("auth_date")
-    if auth_date_raw is not None:
-        try:
-            auth_age = time.time() - int(auth_date_raw)
-            if auth_age > max_age_seconds or auth_age < -300:
-                return None
-        except (ValueError, TypeError):
-            return None
-    user_json = parsed.get("user")
-    user_obj: Optional[Dict[str, Any]] = None
-    if user_json:
-        try:
-            user_obj = json.loads(user_json)
-        except Exception:
-            user_obj = None
-    return {
-        "user": user_obj,
-        "auth_date": int(auth_date_raw) if auth_date_raw else None,
-        "raw": parsed,
-    }
 
-    raw_init = handler.headers.get("X-Telegram-Init-Data", "").strip()
-    if not raw_init:
-        auth_hdr = handler.headers.get("Authorization", "").strip()
-        if auth_hdr.lower().startswith("tma "):
-            raw_init = auth_hdr[4:].strip()
-    if not raw_init:
-        return (None, None, False)
-    if not verified or not verified.get("user"):
-        return (None, None, False)
-    u = verified["user"] or {}
-    return (u.get("id"), u.get("username"), True)
-
-# ============================================================================
-def _telegram_push(kind: str, payload) -> None:
-    key = _push_dedup_key(kind, payload)
-    if not _push_dedup_allow(key): return
-    msg = _format_push_message(kind, payload)
-    if msg is None: return
-    if _send_via_bot_api(msg):
-        logger.info(f"📲 Push sent ({kind}) to TELEGRAM_CHAT_ID")
-    else:
-        logger.warning(f"📲 Push failed ({kind})")
-
-def _push_worker_loop() -> None:
-    while True:
-        item = _PUSH_QUEUE.get()
-        try:
-            if item is None:
-                break
-            kind, payload = item
-            _telegram_push(kind, payload)
-        except Exception as e:
-            logger.warning(f"📲 Push worker error: {e}")
-        finally:
-            try:
-                _PUSH_QUEUE.task_done()
-            except Exception:
-                pass
-
-def _ensure_push_worker() -> None:
-    global _PUSH_WORKER_STARTED
-    if _PUSH_WORKER_STARTED:
-        return
-    with _PUSH_WORKER_LOCK:
-        if _PUSH_WORKER_STARTED:
-            return
-        t = threading.Thread(target=_push_worker_loop, name="aei-push-worker", daemon=True)
-        t.start()
-        _PUSH_WORKER_STARTED = True
-
-def _emit_toast(kind: str, payload: Dict[str, Any]) -> int:
-    global _TOAST_SEQ, _TOAST_FIRST_AVAILABLE_SEQ, _TOAST_BUFFER
-    with _TOAST_LOCK:
-        maxlen = _TOAST_BUFFER.maxlen
-        if maxlen is None or maxlen <= 0:
-            _TOAST_BUFFER = deque(maxlen=1)
-        was_full = (len(_TOAST_BUFFER) >= _TOAST_BUFFER.maxlen)
-        _TOAST_SEQ += 1
-        seq = _TOAST_SEQ
-        entry = dict(payload)
-        entry["kind"] = kind
-        entry["seq"] = seq
-        if "ts" not in entry:
-            entry["ts"] = datetime.now().isoformat()
-        _TOAST_BUFFER.append(entry)
-        if was_full and len(_TOAST_BUFFER) > 0:
-            _TOAST_FIRST_AVAILABLE_SEQ = _TOAST_BUFFER[0].get("seq", _TOAST_SEQ)
-        elif _TOAST_FIRST_AVAILABLE_SEQ == 0 and len(_TOAST_BUFFER) > 0:
-            _TOAST_FIRST_AVAILABLE_SEQ = _TOAST_BUFFER[0].get("seq", seq)
-    try:
-        _ensure_push_worker()
-        try:
-            _PUSH_QUEUE.put_nowait((kind, entry))
-        except queue.Full:
-            dropped = False
-            try:
-                _PUSH_QUEUE.get_nowait()
-                _PUSH_QUEUE.task_done()
-                dropped = True
-            except Exception:
-                pass
-            try:
-                _PUSH_QUEUE.put_nowait((kind, entry))
-            except Exception as e:
-                logger.warning(f"📲 Push queue full; dropped toast kind={kind} seq={seq} (evicted_oldest={dropped}): {e}")
-    except Exception as e:
-        logger.warning(f"📲 Push dispatch failed: {e}")
-    return seq
-
-# ============================================================================
-# C-A1: ALERT EMISSION
-# ============================================================================
-# The FF emits Alert(...) at every execution subblock and at every edge
-# case. The three families are:
-#   (a) The Long/Short alerts inside the `if(signal != 0)` block:
-#       Alert("Long:", price) and Alert("Short:", price).
-#   (b) The Diamond/Ruby header alerts at the top of each toll/count
-#       subblock: Alert("🔷", "Diamond", fg) and Alert("🔻", "Ruby", fg).
-#   (c) The Sin./Sine. edge-case alerts inside the OnGaurd(-1) block.
-#
-# Family (a) is emitted as a "long" or "short" alert toast.
-# Family (b) is already emitted as an execution toast; the CS glyph is
-# 𝒟_Diamond / ℛ_Ruby. The header fires BEFORE the body's own execution
-# toast so the user sees the branch label, then the body event.
-# Family (c) is emitted as a "sin" or "sine" alert toast.
-#
-# All three reuse the PUSH_ON_SIGNAL gate (they are signal-path events).
-# The CS glyphs are 𝒮_Long / 𝒮_Short / 𝒮_sin / 𝒮_sine.
-# ============================================================================
-def _emit_alert(sub: str, payload: Dict[str, Any]) -> int:
-    body = dict(payload)
-    body["sub"] = sub
-    return _emit_toast("alert", body)
-
-
-# ============================================================================
-# DATACLASSES
-# ============================================================================
-@dataclass
-class PriceData:
-    bid: Decimal = Decimal('0.0')
-    ask: Decimal = Decimal('0.0')
-    close: Decimal = Decimal('0.0')
-    open: Decimal = Decimal('0.0')
-    high: Decimal = Decimal('0.0')
-    low: Decimal = Decimal('0.0')
-    volume: Decimal = Decimal('0.0')
-    timestamp: datetime = field(default_factory=datetime.now)
-    provider: str = ""
-
-    @property
-    def spread(self) -> Decimal:
-        return self.ask - self.bid
-
-@dataclass
-class IndicatorState:
-    adx: Decimal = Decimal('50.0')
-    stochastic: Decimal = Decimal('50.0')
-    rvi: Decimal = Decimal('50.0')
-    ac: Decimal = Decimal('50.0')
-    force: Decimal = Decimal('50.0')
-    obv: Decimal = Decimal('50.0')
-    ad: Decimal = Decimal('50.0')
-    mfi: Decimal = Decimal('50.0')
-    momentum: Decimal = Decimal('50.0')
-    dem: Decimal = Decimal('50.0')
-    wpr: Decimal = Decimal('50.0')
-    cci: Decimal = Decimal('50.0')
-    rsi: Decimal = Decimal('50.0')
-    ihk_kijun: Decimal = Decimal('50.0')
-    ihk_tenkan: Decimal = Decimal('50.0')
-
-@dataclass
-class Order:
-    ticket: int
-    side: str
-    entry: Decimal
-    sl: Decimal = Decimal('0.0')
-    tp: Decimal = Decimal('0.0')
-    lot: Decimal = Decimal('0.01')
-    opened_at: datetime = field(default_factory=datetime.now)
-    closed_at: Optional[datetime] = None
-    close_price: Optional[Decimal] = None
-
-    def pnl(self, current_price: Decimal) -> Decimal:
-        if self.side == 'BUY':
-            return (current_price - self.entry) * self.lot * Decimal('100000')
-        else:
-            return (self.entry - current_price) * self.lot * Decimal('100000')
-
-@dataclass
-class AEI_CoreState:
-    KC: bool = True
-    invert: bool = True
-    tag: int = -1
-    prime: int = -1
-    dime: int = -1
-    mem: int = -1
-    tick: int = 0
-    y: int = Y_START
-    signal: Decimal = Decimal('0.0')
-    signature: bool = False
-    tick_tock: bool = False
-    FG: bool = False
-    GF: bool = False
-    Buy: int = -1
-    Sell: int = -1
-    A: bool = True
-    B: bool = True
-    a: bool = True
-    b: bool = True
-    ab: bool = False
-    ba: bool = True
-    u: bool = False
-    v: bool = False
-    lOrder_id: int = -1
-    kOrder_id: int = -1
-    D: Decimal = Decimal('0.0')
-    E: Decimal = Decimal('0.0')
-    p: Decimal = Decimal('0.0')
-    q: Decimal = Decimal('0.0')
-    K: bool = False
-    C: bool = True
-    c: bool = True
-    iC: bool = True
-    jC: bool = True
-    Cc: bool = True
-    cC: bool = True
-    safety: bool = False
-    Z: int = Y_START + 1
-    z: int = Y_START + 1
-    O: int = Y_START + 1
-    o: int = Y_START + 1
-    r: int = 0
-    W: int = Y_START + 1
-    w: int = Y_START + 1
-    I: int = 0
-    iI: int = 0
-    J: int = 0
-    iJ: int = 0
-    ij: int = 0
-    h: int = 0
-    iZ: int = Y_START + 1
-    iz: int = Y_START + 1
-    iW: int = Y_START + 1
-    iw: int = Y_START + 1
-    iO: int = Y_START + 1
-    io: int = Y_START + 1
-    ir: int = 0
-    count: int = 0
-    toll: int = 0
-    tally: str = "   "
-    m: int = 0
-    n: int = 0
-    authoritative_m: int = 0
-    authoritative_n: int = 0
-    authoritative_h: int = -1
-    m_now: int = 0
-    n_now: int = 0
-    lPass: Decimal = Decimal('0.0')
-    ilPass: Decimal = Decimal('0.0')
-    kPass: Decimal = Decimal('0.0')
-    ikPass: Decimal = Decimal('0.0')
-    Premium: List[Decimal] = field(default_factory=lambda: [Decimal('0.0')] * (X_PERIOD - Y_START))
-    Discount: List[Decimal] = field(default_factory=lambda: [Decimal('0.0')] * (X_PERIOD - Y_START))
-    HH: List[Decimal] = field(default_factory=lambda: [Decimal('0.0')] * (X_PERIOD - Y_START))
-    LL: List[Decimal] = field(default_factory=lambda: [Decimal('0.0')] * (X_PERIOD - Y_START))
-    k: List[bool] = field(default_factory=lambda: [False] * (X_PERIOD - Y_START))
-    l: List[bool] = field(default_factory=lambda: [False] * (X_PERIOD - Y_START))
-    U: List[bool] = field(default_factory=list)
-    R: bool = True
-    Regime: List[str] = field(default_factory=lambda: ["sRange"] * (X_PERIOD - Y_START))
-    iA: List[List[Decimal]] = field(default_factory=lambda: [[Decimal('50.0')] * (X_PERIOD - Y_START) for _ in range(13)])
-    cA: List[List[Decimal]] = field(default_factory=lambda: [[Decimal('50.0')] * (X_PERIOD - Y_START) for _ in range(13)])
-    kA: List[List[Decimal]] = field(default_factory=lambda: [[Decimal('50.0')] * (X_PERIOD - Y_START) for _ in range(13)])
-    lA: List[List[Decimal]] = field(default_factory=lambda: [[Decimal('50.0')] * (X_PERIOD - Y_START) for _ in range(13)])
-    IHKk: List[Decimal] = field(default_factory=list)
-    IHKt: List[Decimal] = field(default_factory=list)
-    RSI: List[Decimal] = field(default_factory=list)
-    CCI: List[Decimal] = field(default_factory=list)
-    MOM: List[Decimal] = field(default_factory=list)
-    AD: List[Decimal] = field(default_factory=list)
-    OBV: List[Decimal] = field(default_factory=list)
-    Force: List[Decimal] = field(default_factory=list)
-    MFI: List[Decimal] = field(default_factory=list)
-    DeM: List[Decimal] = field(default_factory=list)
-    RVIm: List[Decimal] = field(default_factory=list)
-    AC: List[Decimal] = field(default_factory=list)
-    StdDev: List[Decimal] = field(default_factory=list)
-    ATR: List[Decimal] = field(default_factory=list)
-    ADX: List[Decimal] = field(default_factory=list)
-    Suply: Decimal = Decimal('0.0')
-    iSuply: Decimal = Decimal('0.0')
-    Demand: Decimal = Decimal('0.0')
-    iDemand: Decimal = Decimal('0.0')
-    Sale: Decimal = Decimal('0.0')
-    iSale: Decimal = Decimal('0.0')
-    Stock: Decimal = Decimal('0.0')
-    iStock: Decimal = Decimal('0.0')
-    iStdDev: Decimal = Decimal('50.0')
-    iATR: Decimal = Decimal('50.0')
-    iIHKk: Decimal = Decimal('50.0')
-    iIHKt: Decimal = Decimal('50.0')
-    FVG: int = -1
-    BL: List[Decimal] = field(default_factory=list)
-    BL_type: List[str] = field(default_factory=list)
-    bottomLine: str = "   "
-    bL: str = "   "
-    S: int = X_PERIOD
-    T: int = X_PERIOD
-    X_scan: int = Y_START
-    Y_scan: int = Y_START
-    t: Optional[datetime] = None
-    iopen: Decimal = Decimal('0.0')
-    iPrice: Decimal = Decimal('0.0')
-    iH: Decimal = Decimal('0.0')
-    iL: Decimal = Decimal('0.0')
-    price: Decimal = Decimal('0.0')
-    Price: Decimal = Decimal('0.0')
-    open: Decimal = Decimal('0.0')
-    chat_id: Optional[int] = None
-    webapp_user_id: Optional[int] = None
-    webapp_username: Optional[str] = None
-    webapp_verified: bool = False
-    webapp_last_seen: Optional[datetime] = None
-
-    trailing_stop_active: bool = False
-    trailing_stop_price: Decimal = Decimal('0.0')
-    trailing_take_profit: Decimal = Decimal('0.0')
-    on_track_runs: int = 0
-    on_stand_runs: int = 0
-    has_open_long: bool = False
-    has_open_short: bool = False
-    trailing_stop_entry: Decimal = Decimal('0.0')
-    trailing_stop_side: str = ""
-
-    last_kronecker_m: int = 0
-    last_kronecker_n: int = 0
-    last_kronecker_h: int = -1
-    fvg_anchor_map: Dict[int, Dict[str, Any]] = field(default_factory=dict)
-    _raw_price_missing: bool = False
-
-    signal_history: List[Dict[str, Any]] = field(default_factory=list)
-    max_signal_history: int = 100
-    last_signal_at: Optional[str] = None
-    bar_close_count: int = 0
-
-    execution_fired: bool = False
-
-    projection_path: List[Dict[str, Any]] = field(default_factory=list)
-    projection_meta: Dict[str, Any] = field(default_factory=dict)
-    projection_computed_at: Optional[str] = None
-    projection_trigger: str = ""
-
-    last_provider: str = ""
-    last_volume: Decimal = Decimal('0.0')
-
-    last_inbound_message_id: Optional[int] = None
-
-# ============================================================================
-# INDICATOR NAME CONSTANT (CS-translated for user-facing display)
-# ============================================================================
-INDICATOR_NAMES = [
-    "ADX", "Stochastic", "RVI", "AC", "Force", "OBV", "AD",
-    "MFI", "Momentum", "DeMarker", "WPR", "CCI", "RSI"
-]
-INDICATOR_NAMES_CS = [
-    "𝒜[0]", "𝒜[1]", "𝒜[2]", "𝒜[3]", "𝒜[4]", "𝒜[5]", "𝒜[6]",
-    "𝒜[7]", "𝒜[8]", "𝒜[9]", "𝒜[10]", "𝒜[11]", "𝒜[12]",
-]
-
-# ============================================================================
-# MODULE-LEVEL INDICATOR HELPERS — MQL4 PARITY
-# ============================================================================
-def sma(data: List[Decimal], period: int) -> Decimal:
-    if len(data) < period or period <= 0:
-        return Decimal('0.0')
-    total = sum(data[-period:], Decimal('0.0'))
-    return total / Decimal(period)
-
-def ema(data: List[Decimal], period: int) -> Decimal:
-    if len(data) < period or period <= 0:
-        return sma(data, period)
-    alpha = Decimal('2.0') / (Decimal(period) + Decimal('1.0'))
-    if len(data) > 1:
-        return alpha * data[-1] + (Decimal('1.0') - alpha) * ema(data[:-1], period)
-    return data[-1]
-
-def rsi(data: List[Decimal], period: int = 14) -> Decimal:
-    if len(data) < period + 1 or period <= 0:
-        return Decimal('50.0')
-    gains = Decimal('0.0')
-    losses = Decimal('0.0')
-    for i in range(period):
-        diff = data[i + 1] - data[i]
-        if diff >= Decimal('0.0'):
-            gains += diff
-        else:
-            losses -= diff
-    avg_gain = gains / Decimal(period)
-    avg_loss = losses / Decimal(period)
-    for i in range(period + 1, len(data)):
-        diff = data[i] - data[i - 1]
-        gain = diff if diff > Decimal('0.0') else Decimal('0.0')
-        loss = -diff if diff < Decimal('0.0') else Decimal('0.0')
-        avg_gain = (avg_gain * Decimal(period - 1) + gain) / Decimal(period)
-        avg_loss = (avg_loss * Decimal(period - 1) + loss) / Decimal(period)
-    if avg_loss == Decimal('0.0'):
-        return Decimal('100.0')
-    rs = avg_gain / avg_loss
-    return Decimal('100.0') - (Decimal('100.0') / (Decimal('1.0') + rs))
-
-def stochastic(high, low, close, k_period=14, d_period=3, slowing=1):
-    if slowing < 1:
-        slowing = 1
-    if len(close) < k_period + slowing - 1 or k_period <= 0:
-        return Decimal('50.0'), Decimal('50.0')
-    raw_k_series = []
-    for i in range(slowing):
-        if len(close) < k_period + i:
-            continue
-        h_i = max(high[-(k_period + i):-i]) if i > 0 else max(high[-k_period:])
-        l_i = min(low[-(k_period + i):-i]) if i > 0 else min(low[-k_period:])
-        r_i = h_i - l_i
-        if r_i == Decimal('0.0'):
-            raw_k_series.append(Decimal('50.0'))
-        else:
-            c_i = close[-1 - i]
-            raw_k_series.append(Decimal('100.0') * (c_i - l_i) / r_i)
-    if not raw_k_series:
-        return Decimal('50.0'), Decimal('50.0')
-    fast_k = sum(raw_k_series) / Decimal(len(raw_k_series))
-    d_series = []
-    for i in range(d_period):
-        if i == 0:
-            d_series.append(fast_k)
-        else:
-            if len(close) < k_period + slowing - 1 + i:
-                d_series.append(fast_k)
-                continue
-            raw_k_i = []
-            for j in range(slowing):
-                idx = -1 - i - j
-                if abs(idx) > len(close) - k_period:
-                    continue
-                h_i = max(high[idx - k_period + 1:idx + 1]) if idx < -1 else max(high[-k_period:])
-                l_i = min(low[idx - k_period + 1:idx + 1]) if idx < -1 else min(low[-k_period:])
-                r_i = h_i - l_i
-                if r_i == Decimal('0.0'):
-                    raw_k_i.append(Decimal('50.0'))
-                else:
-                    raw_k_i.append(Decimal('100.0') * (close[idx] - l_i) / r_i)
-            if raw_k_i:
-                d_series.append(sum(raw_k_i) / Decimal(len(raw_k_i)))
-            else:
-                d_series.append(fast_k)
-    d = sum(d_series) / Decimal(len(d_series)) if d_series else fast_k
-    return fast_k, d
-
-def bollinger_bands(close, period=20, dev=Decimal('2.0')):
-    if len(close) < period or period <= 0:
-        return Decimal('0.0'), Decimal('0.0'), Decimal('0.0')
-    mid = sma(close, period)
-    variance = sum((x - mid) ** 2 for x in close[-period:]) / Decimal(period)
-    std = variance.sqrt() if variance > Decimal('0.0') else Decimal('0.0')
-    upper = mid + dev * std
-    lower = mid - dev * std
-    return upper, mid, lower
-
-def true_range(high, low, close, i):
-    if i + 1 >= len(close):
-        return high[i] - low[i]
-    tr1 = high[i] - low[i]
-    tr2 = abs(high[i] - close[i + 1])
-    tr3 = abs(low[i] - close[i + 1])
-    return max(tr1, tr2, tr3)
-
-def atr(high, low, close, period=14):
-    if len(close) < period + 1 or period <= 0:
-        return Decimal('0.0')
-    trs = []
-    for i in range(period):
-        trs.append(true_range(high, low, close, i))
-    return sum(trs) / Decimal(period)
-
-def stddev(data, period):
-    if len(data) < period or period <= 0:
-        return Decimal('0.0')
-    mean = sum(data[-period:]) / Decimal(period)
-    variance = sum((x - mean) ** 2 for x in data[-period:]) / Decimal(period)
-    return variance.sqrt() if variance > Decimal('0.0') else Decimal('0.0')
-
-def ichimoku(high, low, close, t_period: int, k_period: int, j_period: int):
-    if len(close) < j_period or j_period <= 0 or k_period <= 0 or t_period <= 0:
-        return {"tenkan": Decimal('50.0'), "kijun": Decimal('50.0'),
-                "senkou_a": Decimal('50.0'), "senkou_b": Decimal('50.0')}
-    tenkan = (max(high[-t_period:]) + min(low[-t_period:])) / Decimal('2.0')
-    kijun = (max(high[-k_period:]) + min(low[-k_period:])) / Decimal('2.0')
-    senkou_a = (tenkan + kijun) / Decimal('2.0')
-    senkou_b = (max(high[-j_period:]) + min(low[-j_period:])) / Decimal('2.0')
-    return {"tenkan": tenkan, "kijun": kijun, "senkou_a": senkou_a, "senkou_b": senkou_b}
-
-def to_decimal(value):
-    try:
-        if isinstance(value, Decimal):
-            return value
-        return Decimal(str(value))
-    except Exception:
-        return Decimal('0.0')
-
-# ============================================================================
-# M-1: SYMBOL POINT-SIZE
-# ============================================================================
-def symbol_point(symbol: str) -> Decimal:
-    digits = _symbol_digits(symbol)
-    return Decimal(10) ** Decimal(-digits)
-
-def _symbol_digits(symbol: str) -> int:
-    try:
-        import MetaTrader5 as _mt5  # type: ignore
-        info = _mt5.symbol_info(symbol)
-        if info is not None and hasattr(info, "digits"):
-            return int(info.digits)
-    except Exception:
-        pass
-    if symbol in SYMBOL_DIGITS:
-        return SYMBOL_DIGITS[symbol]
-    for canonical, chain in SYMBOL_FALLBACKS.items():
-        if symbol in chain:
-            return SYMBOL_DIGITS.get(canonical, SYMBOL_DIGITS_DEFAULT)
-    return SYMBOL_DIGITS_DEFAULT
-
-# ============================================================================
-# TELEGRAM WEB APP AUTHENTICATION
-# ============================================================================
-    if not init_data or not bot_token:
-        return None
-    try:
-        parsed = dict(parse_qsl(init_data, keep_blank_values=True))
-    except Exception:
-        return None
-    received_hash = parsed.pop("hash", None)
-    if not received_hash:
-        return None
-    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
-    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
-    expected_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected_hash, received_hash):
-        return None
-    auth_date_raw = parsed.get("auth_date")
-    if auth_date_raw is not None:
-        try:
-            auth_age = time.time() - int(auth_date_raw)
-            if auth_age > max_age_seconds or auth_age < -300:
-                return None
-        except (ValueError, TypeError):
-            return None
-    user_json = parsed.get("user")
-    user_obj: Optional[Dict[str, Any]] = None
-    if user_json:
-        try:
-            user_obj = json.loads(user_json)
-        except Exception:
-            user_obj = None
-    return {
-        "user": user_obj,
-        "auth_date": int(auth_date_raw) if auth_date_raw else None,
-        "raw": parsed,
-    }
-
-    raw_init = handler.headers.get("X-Telegram-Init-Data", "").strip()
-    if not raw_init:
-        auth_hdr = handler.headers.get("Authorization", "").strip()
-        if auth_hdr.lower().startswith("tma "):
-            raw_init = auth_hdr[4:].strip()
-    if not raw_init:
-        return (None, None, False)
-    if not verified or not verified.get("user"):
-        return (None, None, False)
-    u = verified["user"] or {}
-    return (u.get("id"), u.get("username"), True)
-
-# ============================================================================
-# CORE ÆEA ENGINE — Faithful Port of ÆEA.mq4
-# ============================================================================
 class AEEA_Engine:
     def __init__(self):
         self.state = AEI_CoreState()
@@ -3296,7 +1925,6 @@ class AEEA_Engine:
         self._initialization_attempted: bool = False
         self._tick_log_counter: int = 0
         self._price_update_counter: int = 0
-        self._bridge_publish_callback = None
         self._last_feed_warn: Optional[datetime] = None
         self._consecutive_zero_prices: int = 0
         self._indicator_populate_count: int = 0
@@ -3352,9 +1980,6 @@ class AEEA_Engine:
         saved_on_stand = st.on_stand_runs
         saved_signal_history = list(st.signal_history)
         saved_chat_id = None
-        saved_webapp_uid = st.webapp_user_id
-        saved_webapp_uname = st.webapp_username
-        saved_webapp_verified = st.webapp_verified
         saved_comment = self._last_comment_line
         saved_provider = st.last_provider
         saved_volume = st.last_volume
@@ -3449,9 +2074,6 @@ class AEEA_Engine:
         st.on_track_runs = saved_on_track
         st.on_stand_runs = saved_on_stand
         st.signal_history = saved_signal_history
-        st.webapp_user_id = saved_webapp_uid
-        st.webapp_username = saved_webapp_uname
-        st.webapp_verified = saved_webapp_verified
         st.authoritative_m = 0
         st.authoritative_n = 0
         st.authoritative_h = -1
@@ -5757,11 +4379,6 @@ class AEEA_Engine:
             st.bL = price_str
             logger.info(f"▲ Top(): Blue FVG line at {price_str}, FVG={st.FVG}, idx={anchor_idx}")
             created = True
-            if self._bridge_publish_callback:
-                try:
-                    self._bridge_publish_callback("top", price_str)
-                except Exception as e:
-                    logger.warning(f"_bridge_publish_callback failed: {e}")
         _emit_toast("fvg", {
             "action": "commit" if created else "duplicate",
             "type": "top",
@@ -5783,11 +4400,6 @@ class AEEA_Engine:
             st.bL = price_str
             logger.info(f"▼ Bott(): Red FVG line at {price_str}, FVG={st.FVG}, idx={anchor_idx}")
             created = True
-            if self._bridge_publish_callback:
-                try:
-                    self._bridge_publish_callback("bott", price_str)
-                except Exception as e:
-                    logger.warning(f"_bridge_publish_callback failed: {e}")
         _emit_toast("fvg", {
             "action": "commit" if created else "duplicate",
             "type": "bott",
@@ -6805,32 +5417,138 @@ class AEEA_Engine:
             "trigger": st.projection_trigger,
         }
 
+# ============================================================================
+# DASHBOARD WIRING + HEADLESS LOOP (single-repo spec)
+# ============================================================================
+def _dashboard_link(port: int) -> str:
+    """Cloud Shell preview URL inside Cloud Shell, loopback otherwise."""
+    web_host = os.getenv("WEB_HOST", "").strip()
+    if web_host:
+        return f"https://{port}-dot-{web_host}"
+    return f"http://127.0.0.1:{port}"
+
+
+def _maybe_start_dashboard(engine):
+    """Start dashboard.py only when ENABLE_DASHBOARD=1. Returns (port, link) or (None, None)."""
+    if os.getenv("ENABLE_DASHBOARD", "0").strip() not in ("1", "true", "yes"):
+        return None, None
+    try:
+        port = int(os.getenv("DASHBOARD_PORT", "8080").strip() or "8080")
+    except ValueError:
+        port = 8080
+    controls = os.getenv("ENABLE_DASHBOARD_CONTROLS", "0").strip() in ("1", "true", "yes")
+    token = os.getenv("DASHBOARD_TOKEN", "").strip()
+    if controls and not token:
+        logger.warning("ENABLE_DASHBOARD_CONTROLS=1 but DASHBOARD_TOKEN is empty; controls will stay disabled.")
+        controls = False
+    try:
+        import dashboard as _dashboard_mod
+    except Exception as e:
+        logger.warning(f"Dashboard requested but dashboard.py could not be imported: {e}")
+        return None, None
+    try:
+        _dashboard_mod.start(engine, port=port, controls=controls, token=token)
+    except Exception as e:
+        logger.warning(f"Dashboard failed to start on port {port}: {e}")
+        return None, None
+    link = _dashboard_link(port)
+    logger.info(f"Dashboard: {link} (127.0.0.1:{port}, controls={'on' if controls else 'off'})")
+    return port, link
+
+
+def _prompt_credentials(need_token: bool = True, need_chat: bool = True):
+    """Prompt only for the credentials that are actually missing.
+
+    Token: prompted every run when missing, hidden, never written to disk.
+    Chat: prompted only when missing (run.sh normally supplies it from .env).
+    Returns (token_or_None, chat_or_None). EOF / non-interactive -> Nones.
+    """
+    token = None
+    chat = None
+    if need_token:
+        try:
+            token = getpass.getpass("Enter TELEGRAM_BOT_TOKEN (hidden, not stored): ").strip()
+        except Exception:
+            return None, None
+    if need_chat:
+        try:
+            chat = input("Enter TELEGRAM_CHAT_ID: ").strip()
+        except Exception:
+            return None, None
+    return token, chat
+
 
 def main():
+    global _ACTIVE_TOKEN, _ACTIVE_CHAT
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat:
-        logger.error("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are both required.")
+        # Prompt ONLY for what is missing. run.sh normally supplies chat
+        # from .env, so a normal run.sh run prompts for the token only.
+        prompted_token, prompted_chat = _prompt_credentials(
+            need_token=not token, need_chat=not chat
+        )
+        if prompted_token:
+            token = prompted_token
+        if prompted_chat:
+            chat = prompted_chat
+    if not token or not chat:
+        # This logger now has a console handler, so this line is visible.
+        logger.error("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are both required (env or terminal prompt).")
         sys.exit(2)
+    # Publish the credentials for this run only. Token is in memory only
+    # and is never written to disk by this file. Chat and all other config
+    # are persisted by run.sh in .env, not by main.py.
+    _ACTIVE_TOKEN = token
+    _ACTIVE_CHAT = chat
+
     engine = AEEA_Engine()
     engine.OnInit()
     _ensure_push_worker()
-    _send_via_bot_api(f"🟢 *AE EA push-only started*\n*Symbol:* `{SYMBOL}`\n*Interval:* {UPDATE_INTERVAL}s\nNo commands are read. This process only sends Telegram pushes.")
+
+    # Dashboard link FIRST, before any engine output (spec).
+    _dash_port, _dash_link = _maybe_start_dashboard(engine)
+    if _dash_link:
+        print(f"Dashboard: {_dash_link}", flush=True)
+        logger.info(f"Dashboard: {_dash_link}")
+
+    _send_via_bot_api(
+        f"\U0001f7e2 *AE EA push-only started*\n*Symbol:* `{SYMBOL}`\n*Interval:* {UPDATE_INTERVAL}s\n"
+        "No commands are read. This process only sends Telegram pushes."
+    )
     iteration = 0
     try:
         while True:
             iteration += 1
+            # Dashboard pause: main loop honours dashboard.PAUSED.
             try:
-                engine.update_price_from_feed()
-                st = engine.state
-                idx = st.Z - (st.y + 1)
-                regime = st.Regime[idx] if 0 <= idx < len(st.Regime) else "Unknown"
-                logger.info(f"itr#{iteration} price={st.price} vol={st.last_volume} provider={st.last_provider} tick={st.tick} FG={st.FG} regime={regime} bars={st.bar_close_count} signals={len(st.signal_history)} ohlcv={len(engine.ohlcv_history)}")
+                import dashboard as _dm
+                paused = bool(getattr(_dm, "PAUSED", {}).get("paused", False))
             except Exception:
-                logger.exception(f"Feed iteration #{iteration} failed")
+                paused = False
+            if paused:
+                logger.info(f"itr#{iteration} paused via dashboard; feed skipped")
+            else:
+                try:
+                    engine.update_price_from_feed()
+                    st = engine.state
+                    idx = st.Z - (st.y + 1)
+                    regime = st.Regime[idx] if 0 <= idx < len(st.Regime) else "Unknown"
+                    logger.info(
+                        f"itr#{iteration} price={st.price} vol={st.last_volume} provider={st.last_provider} "
+                        f"tick={st.tick} FG={st.FG} regime={regime} bars={st.bar_close_count} "
+                        f"signals={len(st.signal_history)} ohlcv={len(engine.ohlcv_history)}"
+                    )
+                except Exception:
+                    logger.exception(f"Feed iteration #{iteration} failed")
+            # Re-print dashboard link every 10 ticks (spec: every 10 ticks / 2 min).
+            if _dash_link and iteration % 10 == 0:
+                print(f"Dashboard: {_dash_link}", flush=True)
+                logger.info(f"Dashboard: {_dash_link}")
             time.sleep(UPDATE_INTERVAL)
     except KeyboardInterrupt:
         logger.info("Stopping (Ctrl+C).")
-        _send_via_bot_api("🔴 *AE EA push-only stopped*")
+        _send_via_bot_api("\U0001f534 *AE EA push-only stopped*")
+
 if __name__ == "__main__":
     main()

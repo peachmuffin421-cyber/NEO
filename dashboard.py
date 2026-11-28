@@ -1,16 +1,17 @@
-"""Read-only local dashboard for the push-only engine.
+"""Local dashboard for the push-only engine (dashboard.py).
 
 NOT a Mini App, NOT a Telegram WebApp, NOT a public server.
 - Binds 127.0.0.1 only. Nothing outside this Cloud Shell machine can reach it
   directly; Cloud Shell's Web Preview (authenticated to your Google account) is
   the way you view it.
-- GET only. No POST, no commands, no buttons that change state, no initData,
-  no Telegram inbound of any kind. It only READS engine.state / history.
-- Disabled by default. Enable with ENABLE_DASHBOARD=1.
+- Disabled by default. main.py starts it only when ENABLE_DASHBOARD=1.
+- By default: GET only. It only READS engine.state / history. Every POST
+  returns 403.
 - Controls are a SEPARATE opt-in: ENABLE_DASHBOARD_CONTROLS=1 + DASHBOARD_TOKEN=<secret>.
-  Without both, the page stays read-only and every POST returns 403.
+  Only then does POST /api/control work, and only from this loopback page.
   Controls never touch Telegram inbound: Telegram is still outbound-only.
   The control plane is this loopback page only.
+- main.py's loop honours PAUSED: pause/resume actually pauses the feed.
 """
 import json, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer

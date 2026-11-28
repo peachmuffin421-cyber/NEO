@@ -58,7 +58,7 @@ unset _shell_saved _pair _k _val _v
 : "${TELEGRAM_CHAT_ID:=}"
 : "${SYMBOL:=BTC-USD}"
 : "${UPDATE_INTERVAL:=30}"
-: "${ENABLE_DASHBOARD:=0}"
+: "${ENABLE_DASHBOARD:=1}"
 : "${DASHBOARD_PORT:=8080}"
 : "${ENABLE_DASHBOARD_CONTROLS:=0}"
 : "${DASHBOARD_TOKEN:=}"

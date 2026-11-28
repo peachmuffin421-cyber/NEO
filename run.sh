@@ -24,7 +24,7 @@ rm -rf .venv
 ls -d .venv
 # should now say: No such file or directory — good, it's gone
 
-# 4. pyenv for THIS shell only — no bashrc
+# 4. pyenv for THIS shell only, no bashrc
 export PYENV_ROOT="$HOME/.pyenv"
 export PATH="$PYENV_ROOT/bin:$PYENV_ROOT/shims:$PATH"
 
@@ -75,5 +75,26 @@ chmod 600 .env
 unset TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID
 echo ".env written"
 
+set -a
+source .env
+set +a
+
 # Launch App...
-python3 main.py
+DASHBOARD_LINK="http://127.0.0.1:${DASHBOARD_PORT:-8080}"
+if [ -n "${WEB_HOST:-}" ]; then
+  DASHBOARD_LINK="https://${DASHBOARD_PORT:-8080}-dot-${WEB_HOST}"
+fi
+echo "Dashboard: $DASHBOARD_LINK"
+
+touch ae.log
+python3 main.py > ae.log 2>&1 &
+MAIN_PID=$!
+
+tail -n 20 -F ae.log | awk -v link="Dashboard: $DASHBOARD_LINK" 'NR==1{print link} {print} NR%20==0{print link}' &
+TAIL_PID=$!
+
+wait $MAIN_PID
+CODE=$?
+kill $TAIL_PID 2>/dev/null || true
+wait $TAIL_PID 2>/dev/null || true
+exit $CODE

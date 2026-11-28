@@ -1,2 +1,1 @@
-python-telegram-bot==21.*
-httpx==0.27.*
+# stdlib only - no python-telegram-bot, no web framework, no relay client

@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
-# AE EA - push-only single repo runner (run.sh)
+# AE EA - single repo runner (run.sh) - bot is the relay
+#
+# Bot relay: outbound pushes via sendMessage + inbound via getUpdates polling.
+# No webhook, no inbound port. Dashboard + bot share one control handler.
+# Execution is SIMULATED (no broker).
 #
 # Credential rule (user-specified):
 #   - TELEGRAM_BOT_TOKEN: NEVER saved. Prompted every session restart,

@@ -10,72 +10,122 @@ Note: Your native response format is already markdown so there's no need to use 
 # **Prompt:**
 > "Compose a single repo rendition of the exact ÆEA TWA, so no worker agent, that I can run a server from and host the local client side through, which is the same Google Cloud Shell session, but only push notifies to the telegram bot, where the frontend client and backend server need to use the bot as the relay between them, since anything can listen to what happens on the bot and push to it, since direct external access is not possible on an ephemeral code sandbox, retaining full functionalitty of the TWA."
 
-# **AEI / AEA** - Push-Only Single Repo
-One repo, one process, no relay, no listener.
+# **AE** *EA — Single Repo Rendition*
 
-## What changed vs your 3-repo version
-- Before: aei-backend (Heroku) + aei-relay (Cloudflare Worker) + aei-miniapp (GitHub Pages). Now: single `main.py`.
-- Before: FeedClient -> RELAY_URL -> Worker -> Kraken/Stooq/Binance/CoinGecko/Yahoo. Now: FeedClient in `main.py` calls Kraken -> Binance -> CoinGecko -> Yahoo (crypto), Stooq -> Yahoo (equities/futures), Yahoo (FX/indices) directly.
-- Before: python-telegram-bot polling/webhook/commands/buttons/Mini App/bridge/tunnel. Now: none. Outbound-only POST to https://api.telegram.org/bot<token>/sendMessage via stdlib urllib.
-- Chat discovered from inbound messages -> fixed target from env `TELEGRAM_CHAT_ID`.
-- Engine / indicators / execution / FVG / arc projection unchanged.
+Single repo, one process, no worker agent, no webhook, no public server.
 
-The bot cannot receive anything: it never polls, never sets a webhook, never opens a port, never calls getUpdates. If someone messages it, Telegram just holds the message; this process ignores it.
+## What this is
 
-## Run - Google Cloud Shell (ephemeral, console only, no input)
+A single-repo rendition of the AE EA TWA, runnable from one Google Cloud Shell session:
+
+- `main.py` — engine + feed + Telegram bot relay + dashboard launcher
+- `dashboard.py` — local TWA-like client, served from the same process
+- `run.sh` — runner: prompts for the bot token every session, persists non-token vars to `.env`
+- `README.md` — this file
+
+## Architecture: bot is the relay
+
+Direct external access is not possible on an ephemeral sandbox, so the Telegram bot is the relay between frontend and backend.
+
+- **Outbound:** backend pushes signal / execution / FVG / close notifications via Bot API `sendMessage`.
+- **Inbound:** backend polls Bot API `getUpdates` (outbound HTTPS polling, no inbound port). Messages, callback queries, and WebApp `web_app_data` sent to the bot are picked up, executed, and replied to in the same chat.
+- **Inside client side:** the dashboard calls the same shared handler directly via loopback `POST /api/control`.
+
+One handler for both input paths: `main.py:_execute_control(action, params, source, engine)`.
+
+- Path A: dashboard -> `_execute_control(..., source="dashboard")`
+- Path B: Telegram -> `_bot_handle_text()` -> `_execute_control(..., source="bot" / "bot_callback" / "bot_webapp")`
+
+Only the bound chat (`TELEGRAM_CHAT_ID`) is accepted for bot input. Other chats are ignored.
+
+## Execution: SIMULATED, no broker
+
+There is no broker connection, no MT4 `OrderSend`, no real account.
+
+- Orders live only in engine memory (`Order` list). They do not survive a restart.
+- Every execution push, bot reply, and dashboard order element says SIMULATED.
+- Fills are instant at the last price. SL / TP are price levels stored on the simulated order. No real fill, slippage model, partial fill, or account / balance / equity / margin.
+
+## Dashboard: TWA-like, controls server from within
+
+Binds `127.0.0.1` only. View it via Cloud Shell Web Preview. Auto-refreshes every 5 s.
+
+- Candlestick chart from engine OHLCV: bullish blue, bearish red, crosshair with OHLC readout
+- Dashed purple arc-length projection path
+- FVG horizontal lines
+- Engine panel: symbol, price, regime, tick, m / n, signal, provider, bars, signals, open simulated orders
+- Order ticket: side, lot, SL, TP, place simulated order, close by ticket, close all
+- Settings panel: current settings, apply StopLoss / TakeProfit / lot via `apply_settings`
+- Symbol switch, pause / resume feed, projection refresh, test push
+- Open simulated orders table with per-ticket close
+- Projection meta, FVG list, recent signals / executions, bot relay log
+
+Controls are a separate opt-in: `ENABLE_DASHBOARD_CONTROLS=1` + `DASHBOARD_TOKEN=<secret>`. Without both, `POST /api/control` returns 403.
+
+When opened inside Telegram as a WebApp, the dashboard detects `Telegram.WebApp.initData` and enables **Send via Telegram WebApp**, which uses `Telegram.WebApp.sendData()` so the command arrives as `web_app_data` and is handled by the same relay path.
+
+## Bot commands
+
+Send these to the bot in Telegram. All execution is simulated.
+
+```
+/help
+/status
+/symbol SYM            e.g. /symbol ETH-USD
+/pause
+/resume
+/projection
+/orders
+/order BUY|SELL [lot] [sl] [tp]   e.g. /order BUY 0.01 90 110
+/close <ticket|all>
+/settings
+/test_push
+```
+
+JSON relay format is also accepted:
+
+```json
+{"action":"symbol","symbol":"ETH-USD"}
+{"action":"order","side":"BUY","lot":"0.01","sl":"90","tp":"110"}
+{"action":"pause"}
+```
+
+## Run
+
 ```bash
-export TELEGRAM_BOT_TOKEN='123456:ABC...'
-export TELEGRAM_CHAT_ID='8769538718'
-export SYMBOL='BTC-USD'  # optional
-bash run.sh   # or: python3 main.py
-```
-Keep the Cloud Shell session open - ephemeral Cloud Shell stops when the session ends. For a persistent run use a VM / Cloud Run Job / always-on host with the same two env vars; code unchanged. Stop with Ctrl+C (sends one stopped push).
-
-## Env
-See `.env.example`. Only TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID required. SYMBOL, UPDATE_INTERVAL (30s), PUSH_ON_SIGNAL/EXECUTION/FVG/CLOSE, PUSH_DEDUP_WINDOW_MS, ARC_PROJECTION_* keep original meanings.
-
-## Files
-- `main.py` - everything: engine + direct feed + push-only sender + headless loop
-- `run.sh` - loads `.env` if present, asserts the two required vars, runs `main.py`
-- `.env.example`, `.gitignore`, `requirements.txt` (stdlib only)
-
-## Optional: local visualisation (no frontend repo, no public server)
-
-`dashboard.py` is a read-only page inside this repo and inside Cloud Shell. NOT the old Mini App: no buttons, no commands, no Telegram WebApp, no initData, no POST. It only reads engine.state / price history and draws price, regime, tick, provider, bars, recent signals on a canvas chart.
-
-```bash
-ENABLE_DASHBOARD=1 DASHBOARD_PORT=8080 bash run.sh
-# then Cloud Shell: top-right menu -> Web Preview -> Preview on port 8080
+bash run.sh
 ```
 
-Why this does not break push-only: binds 127.0.0.1 only, GET only, never talks to Telegram. Leave ENABLE_DASHBOARD=0 and nothing listens at all.
+`run.sh` behaviour:
 
-## Optional: local controls (still NOT Telegram control)
+- `TELEGRAM_BOT_TOKEN`: prompted hidden every session restart, exported in memory only, never written to `.env` or disk. If it is already exported in this shell, it is reused for this run only.
+- Everything else is persisted to `.env` (mode 600) and reloaded next run: `TELEGRAM_CHAT_ID`, `SYMBOL`, `UPDATE_INTERVAL`, `ENABLE_DASHBOARD`, `DASHBOARD_PORT`, `ENABLE_DASHBOARD_CONTROLS`, `DASHBOARD_TOKEN`, plus any `PUSH_*` vars in the environment.
+- If `.env` ever contains a `TELEGRAM_BOT_TOKEN` line, `run.sh` strips it on load and never writes it back.
+- Defaults if unset: `SYMBOL=BTC-USD`, `UPDATE_INTERVAL=30`, `ENABLE_DASHBOARD=1`, `DASHBOARD_PORT=8080`, `ENABLE_DASHBOARD_CONTROLS=0`.
 
-The dashboard can also *control* the backend, but only from the loopback page, only if you opt in twice:
+`main.py` prints the dashboard link first, verifies `/health`, and re-prints the link after every iteration.
 
-```bash
-ENABLE_DASHBOARD=1 ENABLE_DASHBOARD_CONTROLS=1 DASHBOARD_TOKEN='a-long-random-secret' DASHBOARD_PORT=8080 bash run.sh
-```
+## Dashboard endpoints
 
-Controls: **switch symbol** (uses the engine's own `change_symbol()`, which fetches a real price first and rejects the switch if there is no price), **pause / resume feed**, **refresh projection**, **send test push**.
+- `GET /` — TWA-like dashboard HTML
+- `GET /api/state` — live state: price, regime, tick, m/n, signal, OHLCV, projection, orders, settings, FVG, bot log, `simulated: true`
+- `GET /health` — `{"ok":true,"dashboard":"twa-like","simulated":true,"bot_relay":"getUpdates-polling"}`
+- `POST /api/control` — `{action, token, ...params}`. Requires controls enabled + `DASHBOARD_TOKEN` (body `token` or `X-Dashboard-Token` header). Actions: `symbol`, `pause`, `resume`, `projection`, `test_push`, `order`, `close`, `orders`, `settings`, `apply_settings`, `status`.
 
-What it does NOT do: give Telegram any control. Nobody can message the bot to change anything - the bot still never reads Telegram. The control plane is the Cloud Shell Web Preview page, token-gated, `127.0.0.1` only. Without `ENABLE_DASHBOARD_CONTROLS=1` + a `DASHBOARD_TOKEN`, POST returns 403 and the page stays read-only.
+## Feed
 
-## Dashboard link in the console feed
+Direct, no Cloudflare Worker:
 
-The dashboard link is printed **first**, before any engine output, and re-printed every 10 ticks / 2 minutes, so it stays near the top of the Cloud Shell feed and stays clickable. Inside Cloud Shell it prints as `https://<port>-dot-<WEB_HOST>` (the real preview URL); outside Cloud Shell it falls back to `http://127.0.0.1:<port>`.
+- Crypto: Kraken -> Binance -> CoinGecko -> Yahoo
+- Equities / futures: Stooq -> Yahoo
+- Forex / indices: Yahoo
 
-## Credentials: prompted every run, never stored
+## Engine
 
-By default nothing is stored. If `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` are not already in the environment, `main.py` **asks you in the terminal on every run**:
+Engine / indicators / FVG / arc-length projection behaviour is carried over from the audited port. The only execution change is the one stated above: MT4 broker execution is replaced by in-memory simulated orders, labelled SIMULATED everywhere.
 
-```
-Enter TELEGRAM_BOT_TOKEN (hidden, not stored): ********
-Enter TELEGRAM_CHAT_ID: 8769538718
-```
+## Limits
 
-- The token is typed hidden (nothing echoes), the chat ID is plain input.
-- Both live only in process memory for that run. Nothing is written to `.env`, to disk, to shell history, or to the logs. The token is never printed.
-- Close the Shell / stop the process and the values are gone - next run asks again.
-- If you *do* want stored credentials (e.g. a VM / CI job), export the vars or run `LOAD_DOTENV=1 bash run.sh` to load `.env`. Non-interactive runs (no terminal) cannot be prompted and will exit with code 2 instead of hanging.
+- Orders, toast buffer, bot command log, and engine state are in-memory. Restart clears simulated orders.
+- Dashboard is loopback only. It is not a public server.
+- Bot input is polling-based. There is a short poll delay between sending a Telegram command and its execution.

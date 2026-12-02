@@ -7,8 +7,8 @@
 > "Proceed with the constraint-locked contiguously generated segments of the unabridged README.MD covering all the supporting files [satisfying all Constraints], all together, as one, concatenated.
 Note: Your native response format is already markdown so there's no need to use markdown code blocks."
 
-# **Peompt:**
-> "I want a single Repo version of this, so no relay, that I can run from an ephemeral Google Cloud Sell that only push notifies to the telegram bot and not listen for anything from it. It has to run from the console without the need for input externally."
+# **Prompt:**
+> "Compose a single repo rendition of the exact ÆEA TWA, so no worker agent, that I can run a server from and host the local client side through, which is the same Google Cloud Shell session, but only push notifies to the telegram bot, where the frontend client and backend server need to use the bot as the relay between them, since anything can listen to what happens on the bot and push to it, since direct external access is not possible on an ephemeral code sandbox, retaining full functionalitty of the TWA."
 
 # **AEI / AEA** - Push-Only Single Repo
 One repo, one process, no relay, no listener.

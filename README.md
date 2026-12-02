@@ -11,7 +11,6 @@ Note: Your native response format is already markdown so there's no need to use 
 > "Compose a single repo rendition of the exact ÆEA TWA, so no worker agent, that I can run a server from and host the local client side through, which is the same Google Cloud Shell session, but only push notifies to the telegram bot, where the frontend client and backend server need to use the bot as the relay between them, since anything can listen to what happens on the bot and push to it, since direct external access is not possible on an ephemeral code sandbox, retaining full functionalitty of the TWA."
 
 # **AE** *EA — Single Repo Rendition*
-
 Single repo, one process, no worker agent, no webhook, no public server.
 
 ## What this is
@@ -52,13 +51,14 @@ Binds `127.0.0.1` only. View it via Cloud Shell Web Preview. Auto-refreshes ever
 
 - Candlestick chart from engine OHLCV: bullish blue, bearish red, crosshair with OHLC readout
 - Dashed purple arc-length projection path
-- FVG horizontal lines
+- FVG horizontal lines (engine + manual display-only overlays)
 - Engine panel: symbol, price, regime, tick, m / n, signal, provider, bars, signals, open simulated orders
 - Order ticket: side, lot, SL, TP, place simulated order, close by ticket, close all
 - Settings panel: current settings, apply StopLoss / TakeProfit / lot via `apply_settings`
 - Symbol switch, pause / resume feed, projection refresh, test push
 - Open simulated orders table with per-ticket close
 - Projection meta, FVG list, recent signals / executions, bot relay log
+- Extra original-TWA pieces restored: symbol picker, timeframe picker (1m/5m/15m/1h/4h/1d aggregation in browser), chart-type CANDLES/LINE, CHART/GRID/REGIME views, indicator subpanels (RSI, CCI, Stochastic, ADX, Momentum, MFI), Bollinger + volume overlays, regime map, toast stack, log view, help modal
 
 Controls are a separate opt-in: `ENABLE_DASHBOARD_CONTROLS=1` + `DASHBOARD_TOKEN=<secret>`. Without both, `POST /api/control` returns 403.
 
@@ -111,6 +111,7 @@ bash run.sh
 - `GET /api/state` — live state: price, regime, tick, m/n, signal, OHLCV, projection, orders, settings, FVG, bot log, `simulated: true`
 - `GET /health` — `{"ok":true,"dashboard":"twa-like","simulated":true,"bot_relay":"getUpdates-polling"}`
 - `POST /api/control` — `{action, token, ...params}`. Requires controls enabled + `DASHBOARD_TOKEN` (body `token` or `X-Dashboard-Token` header). Actions: `symbol`, `pause`, `resume`, `projection`, `test_push`, `order`, `close`, `orders`, `settings`, `apply_settings`, `status`.
+- Original TWA compat: `GET /toasts /signals /ohlcv /fvg /indicators /regime-map /miniapp-state /log /status /orders /settings /projection /diagnostics /handshake`, `POST /projection/refresh /symbol /orders`
 
 ## Feed
 
@@ -126,6 +127,6 @@ Engine / indicators / FVG / arc-length projection behaviour is carried over from
 
 ## Limits
 
-- Orders, toast buffer, bot command log, and engine state are in-memory. Restart clears simulated orders.
-- Dashboard is loopback only. It is not a public server.
-- Bot input is polling-based. There is a short poll delay between sending a Telegram command and its execution.
+• Orders, toast buffer, bot command log, and engine state are in-memory. Restart clears simulated orders.
+• Dashboard is loopback only. It is not a public server.
+• Bot input is polling-based. There is a short poll delay between sending a Telegram command and its execution.

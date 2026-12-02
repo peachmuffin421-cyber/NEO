@@ -2,7 +2,10 @@
 # AE EA - single repo runner (run.sh) - bot is the relay
 #
 # Bot relay: outbound pushes via sendMessage + inbound via getUpdates polling.
-# No webhook, no inbound port. Dashboard + bot share one control handler.
+# No webhook, no inbound port. Dashboard + bot share one control handler:
+#   main.py:_execute_control(action, params, source, engine)
+# This relay is IMPLEMENTED (not aspirational): main.py polls getUpdates in a
+# daemon thread, gates to the bound TELEGRAM_CHAT_ID, and replies in-chat.
 # Execution is SIMULATED (no broker).
 #
 # Credential rule (user-specified):
@@ -158,3 +161,6 @@ export TELEGRAM_BOT_TOKEN
 # --- 8. Run ---
 # main.py prints the dashboard link first when ENABLE_DASHBOARD=1.
 exec python3 main.py
+
+# Relay check: main.py starts _ensure_bot_polling(engine) after OnInit.
+# If you see 'Bot relay polling started' in the log, inbound commands work.

@@ -1,250 +1,559 @@
-"""Local dashboard / TWA-like client (dashboard.py).
+"""Local TWA-like dashboard for the single-repo engine (dashboard.py).
 
-- Binds 127.0.0.1 only. Viewed via Cloud Shell Web Preview.
-- Two input paths, one handler (main._execute_control):
-  Path A (inside client side): this page POST /api/control -> shared handler.
-  Path B (bot): Telegram message / callback / WebApp.sendData -> getUpdates
-    polling in main.py -> same shared handler -> push reply to same chat.
-  When opened inside Telegram as a WebApp, the "Send via Telegram WebApp"
-  button uses Telegram.WebApp.sendData() so the command arrives as
-  web_app_data. When opened in Cloud Shell preview, use the normal buttons.
-- Execution is SIMULATED: no broker. Orders live only in engine memory.
-  Every order UI element, log line and Telegram push says SIMULATED.
-- Chart: candlesticks from engine OHLCV (bullish blue / bearish red, MQL4
-  parity), dashed purple projection path, FVG horizontal lines.
+Binds 127.0.0.1 only. View via Cloud Shell Web Preview.
+- GET / -> TWA-like dashboard HTML (candlestick, FVG, arc projection, order ticket, settings)
+- GET /api/state -> live state: price, regime, tick, m/n, signal, OHLCV, projection, orders, settings, FVG, bot log, simulated:true
+- GET /health -> {"ok":true,"dashboard":"twa-like","simulated":true,"bot_relay":"getUpdates-polling"}
+- POST /api/control -> {action, token, ...params} via main.py:_execute_control when available.
+  Actions: symbol, pause, resume, projection, test_push, order, close, orders, settings, apply_settings, status.
+- Original TWA compat: GET /toasts /signals /ohlcv /fvg /indicators /regime-map /miniapp-state /log /status /orders /settings /projection /diagnostics
+- Controls opt-in: ENABLE_DASHBOARD_CONTROLS=1 + DASHBOARD_TOKEN. Without both, POST /api/control returns 403.
+- When opened inside Telegram as a WebApp, detects Telegram.WebApp.initData and enables
+  Send via Telegram WebApp using Telegram.WebApp.sendData() -> web_app_data -> same relay path.
+Execution is SIMULATED everywhere: no broker, no MT4 OrderSend, instant fill at last price.
 """
 import json, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime
+from decimal import Decimal
 
 ENGINE = None
 CONTROLS_ENABLED = False
 DASHBOARD_TOKEN = ""
 PAUSED = {"paused": False}
 SYMBOL_MAP = {}
+SYMBOL = "BTC-USD"
+MANUAL_FVG = []
 
-HTML = """<!doctype html><meta charset=utf-8><meta name=viewport content=width=device-width,initial-scale=1>
-<title>AE EA - TWA-like dashboard (SIMULATED)</title>
-<style>
-body{font-family:system-ui,sans-serif;background:#050510;color:#e6e9f0;margin:0;padding:12px}
-h1{font-size:18px;margin:0 0 4px}.sub{color:#8b93a7;font-size:12px;margin-bottom:10px}
-.badge{display:inline-block;border-radius:99px;padding:2px 10px;font-size:11px;margin-right:6px}
-.sim{background:#3a2a12;color:#f0b35e}.bot{background:#122a1d;color:#7ee2a8}.paused{background:#3a1212;color:#f07171}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin-bottom:10px}
-.card{background:#151a26;border:1px solid #232a3d;border-radius:10px;padding:10px}
-.card .k{color:#8b93a7;font-size:11px;text-transform:uppercase}.card .v{font-size:20px;margin-top:2px}
-.panel{background:#151a26;border:1px solid #232a3d;border-radius:10px;padding:10px;margin-bottom:10px}
-canvas{width:100%;height:280px;background:#0b0e14;border:1px solid #232a3d;border-radius:10px}
-table{width:100%;border-collapse:collapse;font-size:12px}td,th{border-bottom:1px solid #232a3d;padding:5px 6px;text-align:left}th{color:#8b93a7}
-input,select{background:#0b0e14;color:#e6e9f0;border:1px solid #232a3d;border-radius:6px;padding:6px;margin:2px}
-button{background:#1d2b4a;color:#e6e9f0;border:1px solid #2a3a5f;border-radius:6px;padding:6px 10px;margin:2px;cursor:pointer}
-button.danger{background:#3a1a1a}
-.small{font-size:12px;color:#8b93a7}
-</style>
-<h1>AE EA &mdash; TWA-like dashboard <span class=badge sim>SIMULATED &middot; NO BROKER</span><span class=badge bot id=botBadge>Bot relay: polling</span><span class=badge paused id=pausedBadge style="display:none">PAUSED</span></h1>
-<div class=sub id=webappNote>Inside client side + bot input both feed the same engine handler. Orders are simulated only. Auto-refresh 5s.</div>
-<div class=grid id=cards></div>
-<div class=panel id=controls style="display:none">
-<b>Controls (loopback, token required)</b><br>
-<label>Token <input id=token type=password placeholder="DASHBOARD_TOKEN"></label>
-<label>Symbol <select id=sym></select> <input id=symCustom placeholder="or type e.g. SOL-USD"></label>
-<button onclick="ctl('symbol')">Switch symbol</button>
-<button onclick="ctl('pause')">Pause feed</button>
-<button onclick="ctl('resume')">Resume feed</button>
-<button onclick="ctl('projection')">Refresh projection</button>
-<button onclick="ctl('test_push')">Send test push</button>
-<button id=webappBtn style="display:none" onclick="sendViaWebApp()">Send last command via Telegram WebApp</button>
-<div id=ctlResult class=small style="margin-top:6px"></div>
-</div>
-<div class=panel id=orderPanel style="display:none">
-<b>Order ticket &mdash; SIMULATED (no broker)</b><br>
-<label>Side <select id=ordSide><option>BUY</option><option>SELL</option></select></label>
-<label>Lot <input id=ordLot value="0.01" size=6></label>
-<label>SL <input id=ordSL value="0" size=8></label>
-<label>TP <input id=ordTP value="0" size=8></label>
-<button onclick="placeOrder()">Place SIMULATED order</button>
-<label>Ticket <input id=closeTicket size=6 placeholder="ticket"></label>
-<button onclick="closeOrder()">Close ticket</button>
-<button class=danger onclick="ctl('close',{all:true})">Close ALL simulated</button>
-<div class=small>SL/TP are price levels stored on the simulated order. No real fill, no real account.</div>
-</div>
-<div class=panel id=settingsPanel style="display:none">
-<b>Settings</b> <span class=small id=settingsView></span><br>
-<label>StopLoss <input id=setSL size=8></label><label>TakeProfit <input id=setTP size=8></label><label>Lot <input id=setLot size=6></label>
-<button onclick="applySettings()">Apply settings</button>
-</div>
-<canvas id=chart width=900 height=280></canvas>
-<div class=small id=chartInfo>Crosshair: move mouse over chart. Blue = bullish candle, Red = bearish. Dashed purple = projection. Blue/red horizontal = FVG lines.</div>
-<div class=panel><b>Open SIMULATED orders</b><table><thead><tr><th>Ticket</th><th>Side</th><th>Entry</th><th>SL</th><th>TP</th><th>Lot</th><th>PnL (sim)</th><th>Opened</th><th></th></tr></thead><tbody id=orders></tbody></table></div>
-<div class=panel><b>Projection</b><div id=proj class=small></div><b>Engine</b><div id=engine class=small></div></div>
-<div class=panel><b>Bot relay log</b> <span class=small>Commands received via Telegram (getUpdates) + dashboard, same handler.</span><table><thead><tr><th>Time</th><th>Source</th><th>Text</th><th>Result</th></tr></thead><tbody id=botlog></tbody></table></div>
-<div class=panel><b>Recent signals / executions (SIMULATED)</b><table><thead><tr><th>Tick</th><th>Kind</th><th>Detail</th><th>Price</th></tr></thead><tbody id=rows></tbody></table></div>
-<script>
-let IV=5, LAST=null, LAST_CMD=null;
-function tok(){const t=document.getElementById('token').value; if(t) localStorage.setItem('dash_token',t); return t;}
-async function ctl(action,extra){
-  const sym=document.getElementById('symCustom').value.trim()||document.getElementById('sym').value;
-  const body=Object.assign({action,token:tok(),symbol:sym},extra||{});
-  LAST_CMD=body;
-  const r=await fetch('/api/control',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  const j=await r.json(); document.getElementById('ctlResult').textContent=JSON.stringify(j); tick();
-}
-async function placeOrder(){
-  await ctl('order',{side:document.getElementById('ordSide').value,lot:document.getElementById('ordLot').value,sl:document.getElementById('ordSL').value,tp:document.getElementById('ordTP').value});
-}
-async function closeOrder(){
-  const t=document.getElementById('closeTicket').value.trim(); if(!t) return;
-  await ctl('close',{ticket:t});
-}
-async function applySettings(){
-  await ctl('apply_settings',{settings:{StopLoss:document.getElementById('setSL').value,TakeProfit:document.getElementById('setTP').value,lot:document.getElementById('setLot').value}});
-}
-function sendViaWebApp(){
-  try{ if(window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.sendData){ window.Telegram.WebApp.sendData(JSON.stringify(LAST_CMD||{action:'status'})); document.getElementById('ctlResult').textContent='Sent via Telegram.WebApp.sendData (arrives as web_app_data)'; } }catch(e){ document.getElementById('ctlResult').textContent='WebApp sendData failed: '+e; }
-}
-let mouseX=-1, mouseY=-1;
-document.getElementById('chart').addEventListener('mousemove',e=>{const r=e.target.getBoundingClientRect(); mouseX=e.clientX-r.left; mouseY=e.clientY-r.top;});
-async function tick(){
-  try{
-    const s=await (await fetch('/api/state')).json(); LAST=s;
-    const c=(k,v)=>`<div class=card><div class=k>${k}</div><div class=v>${v}</div></div>`;
-    document.getElementById('cards').innerHTML=c('Symbol',s.symbol)+c('Price',s.price)+c('Regime',s.regime)+c('Tick',s.tick)+c('m / n',(s.m??'-')+' / '+(s.n??'-'))+c('Signal',s.signal)+c('Provider',s.provider||'-')+c('Bars',s.bars)+c('Signals',s.signals)+c('Open SIM orders',(s.orders||[]).length)+c('Updated',s.updated||'-');
-    document.getElementById('pausedBadge').style.display=s.paused?'inline-block':'none';
-    if(s.controls){
-      document.getElementById('controls').style.display='block'; document.getElementById('orderPanel').style.display='block'; document.getElementById('settingsPanel').style.display='block';
-      const sel=document.getElementById('sym');
-      if(!sel.options.length){(s.symbols||[]).forEach(x=>{const o=document.createElement('option');o.value=x;o.textContent=x;sel.appendChild(o);});}
-      if(s.settings){ document.getElementById('settingsView').textContent=JSON.stringify(s.settings); document.getElementById('setSL').value=s.settings.StopLoss||''; document.getElementById('setTP').value=s.settings.TakeProfit||''; document.getElementById('setLot').value=s.settings.lot||''; }
-    }
-    document.getElementById('orders').innerHTML=(s.orders||[]).map(o=>`<tr><td>${o.ticket}</td><td>${o.side}</td><td>${o.entry}</td><td>${o.sl}</td><td>${o.tp}</td><td>${o.lot}</td><td>${o.pnl}</td><td>${o.opened_at||''}</td><td><button onclick="ctl('close',{ticket:${o.ticket}})">Close</button></td></tr>`).join('')||'<tr><td colspan=9>No open SIMULATED orders</td></tr>';
-    document.getElementById('proj').textContent='path='+(s.projection&&s.projection.path?s.projection.path.length:0)+' meta='+JSON.stringify(s.projection&&s.projection.meta||{});
-    document.getElementById('engine').textContent='m/n='+(s.m??'')+'/'+(s.n??'')+' signal='+s.signal+' FVG='+(s.fvg?JSON.stringify(s.fvg):'');
-    document.getElementById('botlog').innerHTML=(s.bot_log||[]).slice(-20).reverse().map(r=>`<tr><td>${r.ts||''}</td><td>${r.source||''}</td><td>${r.text||''}</td><td>${r.result||''}</td></tr>`).join('')||'<tr><td colspan=4>No bot commands yet - send /help to the bot in Telegram.</td></tr>';
-    document.getElementById('rows').innerHTML=(s.recent||[]).slice(-20).reverse().map(r=>`<tr><td>${r.tick??''}</td><td>${r.kind??''}</td><td>${(r.event||r.type||r.sub||'')+' '+(r.reason||'')}</td><td>${r.price??''}</td></tr>`).join('')||'<tr><td colspan=4>No signals yet</td></tr>';
-    // Candlestick chart
-    const cv=document.getElementById('chart'),ctx=cv.getContext('2d'),bars=s.ohlcv||[];
-    ctx.clearRect(0,0,cv.width,cv.height);
-    if(bars.length>1){
-      let mn=Infinity,mx=-Infinity; bars.forEach(b=>{mn=Math.min(mn,b.low);mx=Math.max(mx,b.high);}); (s.projection&&s.projection.path||[]).forEach(p=>{const v=parseFloat(p.price); if(!isNaN(v)){mn=Math.min(mn,v);mx=Math.max(mx,v);}});
-      const W=cv.width,H=cv.height, y=v=>H-((v-mn)/((mx-mn)||1))*(H-20)-10, bw=W/(bars.length+Math.max(20,(s.projection&&s.projection.path||[]).length));
-      bars.forEach((b,i)=>{const x=i*bw+bw/2, up=b.close>=b.open; ctx.strokeStyle=up?'#0000ff':'#ff0000'; ctx.fillStyle=up?'#0000ff':'#ff0000'; ctx.beginPath(); ctx.moveTo(x,y(b.high)); ctx.lineTo(x,y(b.low)); ctx.stroke(); const top=y(Math.max(b.open,b.close)), bot=y(Math.min(b.open,b.close)); ctx.fillRect(x-bw*0.35,top,bw*0.7,Math.max(1,bot-top));});
-      // projection dashed purple
-      const proj=s.projection&&s.projection.path||[];
-      if(proj.length){ ctx.strokeStyle='#a855f7'; ctx.setLineDash([6,4]); ctx.beginPath(); proj.forEach((p,i)=>{const x=(bars.length+i)*bw+bw/2, yy=y(parseFloat(p.price)); i?ctx.lineTo(x,yy):ctx.moveTo(x,yy);}); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle='#a855f7'; ctx.fillText('projection (sim)',8,14); }
-      // FVG lines
-      (s.fvg&&s.fvg.lines||[]).forEach((v,i)=>{const fv=parseFloat(v); if(isNaN(fv))return; ctx.strokeStyle=i%2?'#ff0000':'#0000ff'; ctx.beginPath(); ctx.moveTo(0,y(fv)); ctx.lineTo(W,y(fv)); ctx.stroke();});
-      if(mouseX>=0){ ctx.strokeStyle='#8b93a7'; ctx.beginPath(); ctx.moveTo(mouseX,0); ctx.lineTo(mouseX,H); ctx.stroke(); const idx=Math.floor(mouseX/bw); if(bars[idx]){ ctx.fillStyle='#e6e9f0'; ctx.fillText('bar '+idx+' O '+bars[idx].open+' H '+bars[idx].high+' L '+bars[idx].low+' C '+bars[idx].close,8,28); } }
-    } else { ctx.fillStyle='#8b93a7'; ctx.fillText('Waiting for OHLCV...',8,20); }
-  }catch(e){ document.getElementById('rows').innerHTML='<tr><td colspan=4>Engine not responding yet - is main.py running?</td></tr>'; }
-}
-document.addEventListener('DOMContentLoaded',()=>{document.getElementById('token').value=localStorage.getItem('dash_token')||''; try{ if(window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData){ document.getElementById('webappNote').textContent='Opened inside Telegram WebApp (initData present). Use Send via Telegram WebApp, or send commands directly to the bot - both arrive via the bot relay.'; document.getElementById('webappBtn').style.display='inline-block'; } }catch(e){} });
-tick(); setInterval(tick,IV*1000);
-</script>"""
+def _dec_to_float(v):
+    try:
+        if isinstance(v, Decimal):
+            return float(v)
+        return float(v)
+    except Exception:
+        try:
+            return float(str(v))
+        except Exception:
+            return 0.0
+
+def _main_module():
+    # __main__ is main.py in the real run. When main.py is imported under
+    # another name (tests, embedding), also search loaded modules for the relay.
+    try:
+        import __main__ as m
+        if hasattr(m, "_execute_control"):
+            return m
+    except Exception:
+        pass
+    try:
+        import sys
+        for mod in list(sys.modules.values()):
+            try:
+                if mod is not None and hasattr(mod, "_execute_control") and mod is not globals():
+                    return mod
+            except Exception:
+                continue
+    except Exception:
+        pass
+    try:
+        import __main__ as m
+        return m
+    except Exception:
+        return None
+
+def _bot_log_list():
+    m = _main_module()
+    try:
+        if m is not None and hasattr(m, "_BOT_LOG"):
+            return list(getattr(m, "_BOT_LOG"))
+    except Exception:
+        pass
+    return []
+
+def _toast_list():
+    m = _main_module()
+    try:
+        if m is not None and hasattr(m, "_TOAST_BUFFER"):
+            return list(getattr(m, "_TOAST_BUFFER"))[-40:]
+    except Exception:
+        pass
+    return []
+
+def _log_list():
+    m = _main_module()
+    try:
+        if m is not None and hasattr(m, "_LOG_BUFFER"):
+            return list(getattr(m, "_LOG_BUFFER"))[-40:]
+    except Exception:
+        pass
+    return []
+
+def _fvg_list():
+    out = []
+    try:
+        if ENGINE is not None:
+            st = ENGINE.state
+            for i, p in enumerate(list(getattr(st, "BL", []))):
+                t = st.BL_type[i] if i < len(getattr(st, "BL_type", [])) else "top"
+                out.append({"price": str(p), "type": str(t), "source": "engine", "idx": i})
+    except Exception:
+        pass
+    for f in list(MANUAL_FVG):
+        out.append(dict(f))
+    return out
+
+def _ohlcv_list(limit=200):
+    out = []
+    try:
+        if ENGINE is not None:
+            for row in list(getattr(ENGINE, "ohlcv_history", []))[-limit:]:
+                out.append({"open": _dec_to_float(row.get("open")), "high": _dec_to_float(row.get("high")), "low": _dec_to_float(row.get("low")), "close": _dec_to_float(row.get("close")), "volume": _dec_to_float(row.get("volume", 0)), "timestamp": str(row.get("timestamp", "")), "provider": str(row.get("provider", ""))})
+    except Exception:
+        pass
+    return out
 
 def _state():
     eng = ENGINE
-    if eng is None: return {"error": "engine not started"}
+    if eng is None:
+        return {"error": "engine not started", "simulated": True}
     st = eng.state
-    try: idx = st.Z - (st.y + 1)
-    except Exception: idx = -1
+    try:
+        idx = st.Z - (st.y + 1)
+    except Exception:
+        idx = -1
     regime = st.Regime[idx] if 0 <= idx < len(st.Regime) else "Unknown"
-    hist = []
-    try: hist = [float(p.close) for p in list(eng.price_history)[-200:]]
-    except Exception: pass
-    ohlcv = []
     try:
-        for b in list(getattr(eng, "ohlcv_history", []))[-120:]:
-            ohlcv.append({"open": float(b.get("open", 0)), "high": float(b.get("high", 0)), "low": float(b.get("low", 0)), "close": float(b.get("close", 0)), "volume": float(b.get("volume", 0) or 0), "timestamp": str(b.get("timestamp", ""))})
-    except Exception: pass
+        sig = eng.get_signal_status()
+    except Exception:
+        sig = {}
+    try:
+        proj = eng.get_projection()
+    except Exception:
+        proj = {"path": [], "meta": {}}
+    try:
+        orders = eng.list_orders()
+    except Exception:
+        orders = []
+    try:
+        settings = eng.get_settings()
+    except Exception:
+        settings = {}
+    try:
+        regime_map = eng.get_regime_map()
+    except Exception:
+        regime_map = []
+    ohlcv = _ohlcv_list(200)
+    hist = [r["close"] for r in ohlcv]
+    indicators = {}
+    try:
+        for name in ("RSI", "CCI", "Stochastic", "ADX", "Momentum", "MFI"):
+            try:
+                indicators[name] = eng.get_indicator_series(name, 80)
+            except Exception:
+                pass
+    except Exception:
+        pass
     recent = []
-    try: recent = [{"kind": "signal", "tick": getattr(x, "tick", None), "price": str(getattr(x, "price", "")), "type": str(getattr(x, "type", ""))} for x in list(getattr(st, "signal_history", []))[-20:]]
-    except Exception: pass
-    try: recent += [{"kind": e.get("kind", ""), "tick": e.get("tick", ""), "price": str(e.get("price", "")), "event": e.get("event", ""), "reason": e.get("reason", ""), "sub": e.get("sub", "")} for e in list(_TOAST_BUFFER)[-20:]] if "_TOAST_BUFFER" in globals() else []
-    except Exception: pass
-    orders = []
-    try: orders = eng.list_orders()
-    except Exception: pass
-    settings = {}
-    try: settings = eng.get_settings()
-    except Exception: pass
-    proj = {"path": [], "meta": {}}
     try:
-        proj = {"path": [{"step": p.get("step"), "price": str(p.get("price"))} for p in list(getattr(st, "projection_path", []) or [])], "meta": getattr(st, "projection_meta", {}) or {}}
-    except Exception: pass
-    fvg = {"count": 0, "lines": []}
-    try: fvg = {"count": int(getattr(st, "FVG", 0) or 0), "lines": [str(x) for x in list(getattr(st, "BL", []) or [])]}
-    except Exception: pass
-    bot_log = []
+        recent = [{"kind": "signal", "tick": getattr(x, "tick", None), "price": str(getattr(x, "price", "")), "type": str(getattr(x, "type", ""))} for x in list(getattr(st, "signal_history", []))[-20:]]
+    except Exception:
+        pass
+    for t in _toast_list()[-20:]:
+        try:
+            recent.append({"kind": t.get("kind", ""), "tick": t.get("tick", ""), "price": str(t.get("price", "")), "event": t.get("event", ""), "reason": t.get("reason", ""), "sub": t.get("sub", ""), "type": t.get("type", ""), "action": t.get("action", "")})
+        except Exception:
+            pass
+    return {"symbol": globals().get("SYMBOL", "?"), "price": str(getattr(st, "price", "")), "regime": str(regime), "tick": int(getattr(st, "tick", 0)), "m": int(getattr(sig, "m_count", 0)) if isinstance(sig, dict) else 0, "n": int(getattr(sig, "n_count", 0)) if isinstance(sig, dict) else 0, "m_count": int(sig.get("m_count", 0)) if isinstance(sig, dict) else 0, "n_count": int(sig.get("n_count", 0)) if isinstance(sig, dict) else 0, "h": int(sig.get("h_bar", 0)) if isinstance(sig, dict) else 0, "signal": str(getattr(st, "signal", "")), "signal_level": str(getattr(st, "signal", "")), "signal_status": sig, "provider": str(getattr(st, "last_provider", "")), "bars": int(getattr(st, "bar_close_count", 0)), "signals": len(getattr(st, "signal_history", [])), "history": hist, "ohlcv": ohlcv, "projection": proj, "orders": orders, "settings": settings, "fvg": _fvg_list(), "fvgs": _fvg_list(), "regime_map": regime_map, "indicators": indicators, "recent": recent, "bot_log": _bot_log_list(), "bot_relay": "getUpdates-polling", "simulated": True, "updated": datetime.now().isoformat(timespec="seconds"), "controls": CONTROLS_ENABLED, "paused": PAUSED["paused"], "symbols": sorted(list(SYMBOL_MAP.keys()))[:200] if SYMBOL_MAP else ["BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD", "ADA-USD", "DOGE-USD", "LTC-USD", "LINK-USD", "AAPL", "GC=F"]}
+
+def _do_control(action, params):
+    action = str(action or "").strip()
+    # Manual FVG overlay (display-only, engine FVG lines are engine-generated)
+    if action == "fvg_add":
+        try:
+            price = str(params.get("price", "")).strip()
+            typ = str(params.get("type", "top")).strip().lower()
+            if price:
+                MANUAL_FVG.append({"price": price, "type": typ if typ in ("top", "bott", "bottom") else "top", "source": "manual", "idx": len(MANUAL_FVG)})
+                return {"ok": True, "fvg": _fvg_list(), "simulated": True}
+        except Exception as e:
+            return {"error": str(e), "simulated": True}
+        return {"error": "price_required", "simulated": True}
+    if action == "fvg_clear":
+        MANUAL_FVG.clear()
+        return {"ok": True, "fvg": _fvg_list(), "simulated": True}
+    m = _main_module()
+    if m is not None and hasattr(m, "_execute_control"):
+        try:
+            return m._execute_control(action, params, source="dashboard", engine=ENGINE)
+        except Exception as e:
+            return {"error": str(e), "simulated": True}
+    # Fallback if main.py relay is not loaded (dashboard run standalone)
+    if ENGINE is None:
+        return {"error": "engine not started", "simulated": True}
     try:
-        import __main__ as _m
-        bot_log = [dict(x) for x in list(getattr(_m, "_BOT_COMMAND_LOG", []) or [])]
-    except Exception: pass
-    return {"symbol": globals().get("SYMBOL", "?"), "price": str(getattr(st, "price", "")), "regime": str(regime),
-            "tick": int(getattr(st, "tick", 0)), "provider": str(getattr(st, "last_provider", "")),
-            "bars": int(getattr(st, "bar_close_count", 0)), "signals": len(getattr(st, "signal_history", [])),
-            "history": hist, "ohlcv": ohlcv, "projection": proj, "orders": orders, "settings": settings, "fvg": fvg,
-            "m": int(getattr(st, "authoritative_m", 0) or 0), "n": int(getattr(st, "authoritative_n", 0) or 0),
-            "signal": str(getattr(st, "signal", "")), "recent": recent, "updated": datetime.now().isoformat(timespec="seconds"),
-            "controls": CONTROLS_ENABLED, "paused": PAUSED["paused"], "simulated": True, "bot_log": bot_log,
-            "symbols": sorted(list(SYMBOL_MAP.keys()))[:120] if SYMBOL_MAP else ["BTC-USD","ETH-USD","SOL-USD","XRP-USD","ADA-USD","DOGE-USD","LTC-USD","LINK-USD","AAPL","GC=F"]}
+        if action == "pause":
+            PAUSED["paused"] = True
+            return {"ok": True, "paused": True, "simulated": True}
+        if action == "resume":
+            PAUSED["paused"] = False
+            return {"ok": True, "paused": False, "simulated": True}
+        if action == "symbol":
+            return ENGINE.change_symbol(str(params.get("symbol", "")).upper())
+        if action == "projection":
+            ENGINE._project_arc_length(trigger="manual_refresh")
+            return ENGINE.get_projection()
+        if action == "test_push":
+            return {"ok": True, "simulated": True}
+        if action == "order":
+            _o = ENGINE.place_order(str(params.get("side", "BUY")).upper(), Decimal(str(params.get("lot", "0.01"))), Decimal(str(params.get("sl", "0"))), Decimal(str(params.get("tp", "0"))))
+            _o["simulated"] = True; _o["note"] = "SIMULATED - instant fill at last price, no broker"; return _o
+        if action == "close":
+            t = str(params.get("ticket", ""))
+            _c = ENGINE.close_order(all=(t.lower() == "all")) if t.lower() == "all" else ENGINE.close_order(ticket=int(t))
+            _c["simulated"] = True; return _c
+        if action == "orders":
+            return {"ok": True, "orders": ENGINE.list_orders(), "simulated": True}
+        if action == "settings":
+            return {"ok": True, "settings": ENGINE.get_settings(), "simulated": True}
+        if action == "apply_settings":
+            return ENGINE.apply_settings({k: v for k, v in params.items() if k not in ("action", "token")})
+        if action == "status":
+            return {"ok": True, "simulated": True, "signal_status": ENGINE.get_signal_status(), "orders": ENGINE.list_orders(), "settings": ENGINE.get_settings()}
+        return {"error": "unknown_action", "action": action, "simulated": True}
+    except Exception as e:
+        return {"error": str(e), "simulated": True}
+
+HTML = """<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>AE EA - TWA-like dashboard (SIMULATED)</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#050510;color:#aaccff;margin:0;padding:10px}
+h1{font-size:18px;margin:0 0 4px}.sub{color:#6688aa;font-size:12px;margin-bottom:10px}
+.badge{display:inline-block;background:#1d2b22;color:#7ee2a8;border-radius:99px;padding:2px 10px;font-size:12px}
+.badge.warn{background:#2b211d;color:#f0b35e}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:10px}
+.card{background:#0a0a18;border:1px solid #335577;border-radius:10px;padding:10px}
+.card .k{color:#6688aa;font-size:11px;text-transform:uppercase}.card .v{font-size:20px;margin-top:2px}
+.toolbar{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+button,select,input{background:#14203a;color:#aaccff;border:1px solid #4488aa;border-radius:6px;padding:6px 10px;font-size:13px}
+button.primary{background:#224466;color:#fff}button.danger{background:#4a1a26;border-color:#ff4466}
+button.active{background:#00ff88;color:#000}
+canvas{width:100%;height:320px;background:#050510;border:1px solid #335577;border-radius:10px;display:block}
+table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}td,th{border-bottom:1px solid #232a3d;padding:6px 8px;text-align:left}th{color:#6688aa}
+.panel{background:#0a0a18;border:1px solid #335577;border-radius:10px;padding:10px;margin-bottom:10px}
+.flex{display:flex;flex-wrap:wrap;gap:10px}.flex>*{flex:1 1 280px}
+.modal{position:fixed;inset:0;background:rgba(0,0,0,.7);display:none;align-items:center;justify-content:center;z-index:99}
+.modal.open{display:flex}.modalBox{background:#0a0a18;border:1px solid #4488aa;border-radius:10px;padding:14px;max-width:520px;width:92%;max-height:88vh;overflow:auto}
+.row{display:flex;gap:8px;align-items:center;margin:6px 0;flex-wrap:wrap}.row label{min-width:90px;color:#6688aa;font-size:13px}
+.symItem{padding:8px;border-bottom:1px solid #232a3d;cursor:pointer}.symItem:hover{background:#224466}
+.toast{border:1px solid #335577;border-radius:8px;padding:8px;margin:4px 0;font-size:12px}
+.small{font-size:12px;color:#6688aa}
+</style>
+<h1>AE EA &mdash; TWA-like dashboard <span class=badge>SIMULATED &middot; NO BROKER</span> <span class=badge warn id=connBadge>bot relay: getUpdates-polling</span></h1>
+<div class=sub>Push-only is gone. Bot commands, dashboard controls, and Telegram WebApp sendData all go through the same handler. Execution is SIMULATED: instant fill at last price, no broker, no real fill. Auto-refreshes every <span id=ival>5</span>s. <span id=webappNote></span></div>
+<div class=toolbar>
+<button id=btnSymbol onclick="openSymbol()">Symbol: <span id=symLabel>BTC-USD</span> &#9662;</button>
+<button onclick="openTF()">TF: <span id=tfLabel>1m</span> &#9662;</button>
+<button id=btnChartType onclick="toggleChartType()">CANDLES</button>
+<button id=btnViewChart onclick="setView('chart')" class=active>CHART</button>
+<button id=btnViewGrid onclick="setView('grid')">GRID</button>
+<button id=btnViewRegime onclick="setView('regime')">REGIME</button>
+<button onclick="openIndicator()">+ IND</button>
+<button onclick="toggleFvgPanel()">&#8497;_VG list</button>
+<button id=btnBB onclick="toggleBB()">BB</button>
+<button id=btnVol onclick="toggleVol()">VOL</button>
+<button id=btnArc onclick="toggleArc()">ARC</button>
+<button onclick="ctl('projection')">Refresh projection</button>
+<button onclick="openSettings()">Settings</button>
+<button onclick="openHelp()">Help</button>
+<label><input type=checkbox id=chkWebApp> Send via Telegram WebApp</label>
+</div>
+<div class=grid id=cards></div>
+<div id=viewChart>
+<div style="display:flex;justify-content:space-between"><b id=chartHeader>Chart</b><span id=crosshairReadout class=small>Hover chart for OHLC + crosshair</span></div>
+<canvas id=chartCanvas width=900 height=320></canvas>
+<div class=small>Blue = bullish candle &middot; Red = bearish candle &middot; Dashed purple = arc-length projection &middot; Blue horizontal = FVG top &middot; Red horizontal = FVG bott &middot; Gold = Bollinger</div>
+<div id=subPanelStack></div>
+</div>
+<div id=viewGrid style="display:none"><h3>OHLCV grid</h3><table><thead><tr><th>Time</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Volume</th></tr></thead><tbody id=gridBody></tbody></table></div>
+<div id=viewRegime style="display:none"><h3>Regime map</h3><table><thead><tr><th>Idx</th><th>Regime</th><th>k</th><th>l</th><th>Premium</th><th>Discount</th><th>HH</th><th>LL</th></tr></thead><tbody id=regimeBody></tbody></table></div>
+<div class=flex>
+<div class=panel><h3>Order ticket - SIMULATED</h3>
+<div class=row><label>Side</label><select id=otSide><option>BUY</option><option>SELL</option></select></div>
+<div class=row><label>Lot</label><input id=otLot value="0.01"></div>
+<div class=row><label>SL</label><input id=otSL value="0"></div>
+<div class=row><label>TP</label><input id=otTP value="0"></div>
+<div class=row><button class=primary onclick="placeOrder()">PLACE simulated order</button><button class=danger onclick="ctl('close',{ticket:'all'})">CLOSE ALL</button></div>
+<div id=orderResult class=small></div>
+<h4>Open simulated orders</h4><table><thead><tr><th>Ticket</th><th>Side</th><th>Entry</th><th>SL</th><th>TP</th><th>Lot</th><th>PnL</th><th></th></tr></thead><tbody id=ordersBody></tbody></table>
+</div>
+<div class=panel><h3>Projection</h3><div id=projMeta></div><h3>FVG list</h3><div id=fvgList></div>
+<div class=row><input id=fvgPrice placeholder="price"><select id=fvgType><option value=top>top (blue)</option><option value=bott>bott (red)</option></select><button onclick="addFvg()">Add manual FVG</button><button onclick="ctl('fvg_clear',{})">Clear manual</button></div>
+<div class=small>Engine FVG lines are engine-generated. Manual lines are display-only overlays.</div>
+</div>
+</div>
+<div class=panel><h3>Engine</h3><div id=enginePanel></div><h3>Bot relay log</h3><div id=botLog></div><h3>Recent signals / executions / toasts</h3><div id=toastStack></div></div>
+<div class=panel><h3>Controls</h3>
+<div class=row><label>Control token</label><input id=token type=password placeholder="DASHBOARD_TOKEN"><span class=small>Required when controls are enabled.</span></div>
+<div class=row><label>Symbol</label><select id=symSelect></select><input id=symCustom placeholder="or type e.g. SOL-USD"><button onclick="changeSymbol()">Switch symbol</button></div>
+<div class=row><button onclick="ctl('pause')">Pause feed</button><button onclick="ctl('resume')">Resume feed</button><button onclick="ctl('projection')">Refresh projection</button><button onclick="ctl('test_push')">Send test push</button><button onclick="ctl('status')">Status</button><button onclick="ctl('settings')">Settings</button></div>
+<div id=ctlResult class=small></div></div>
+<div id=modalSymbol class=modal><div class=modalBox><h3>Symbol picker</h3><input id=symSearch placeholder="Search symbol..." oninput="renderSymbols()"><div id=symList></div><button onclick="closeModal('modalSymbol')">Close</button></div></div>
+<div id=modalTF class=modal><div class=modalBox><h3>Timeframe</h3><div id=tfList></div><button onclick="closeModal('modalTF')">Close</button></div></div>
+<div id=modalInd class=modal><div class=modalBox><h3>Add indicator subpanel</h3><div id=indList></div><button onclick="closeModal('modalInd')">Close</button></div></div>
+<div id=modalSettings class=modal><div class=modalBox><h3>Settings - SIMULATED</h3><div id=settingsForm></div><div class=row><button class=primary onclick="saveSettings()">Save</button><button onclick="closeModal('modalSettings')">Cancel</button></div></div></div>
+<div id=modalHelp class=modal><div class=modalBox><h3>Help - bot commands (all SIMULATED)</h3><pre>/help
+/status
+/symbol SYM            e.g. /symbol ETH-USD
+/pause
+/resume
+/projection
+/orders
+/order BUY|SELL [lot] [sl] [tp]   e.g. /order BUY 0.01 90 110
+/close &lt;ticket|all&gt;
+/settings
+/test_push
+JSON relay: {"action":"symbol","symbol":"ETH-USD"}
+JSON relay: {"action":"order","side":"BUY","lot":"0.01","sl":"90","tp":"110"}
+</pre><button onclick="closeModal('modalHelp')">Close</button></div></div>
+<script>
+let S=null, TF=1, chartType='CANDLES', view='chart', showBB=false, showVol=true, showArc=true, subPanels=[];
+let cross={x:null,y:null};
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+function api(path,opts){return fetch(path,opts).then(r=>r.json())}
+function token(){return document.getElementById('token').value}
+function isWebApp(){return !!(window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.initData)}
+function webAppSend(action,params){
+  if(document.getElementById('chkWebApp').checked && isWebApp()){
+    try{window.Telegram.WebApp.sendData(JSON.stringify(Object.assign({action:action},params||{}))); document.getElementById('ctlResult').textContent='Sent via Telegram WebApp (web_app_data) - SIMULATED'; return true;}catch(e){console.log(e)}
+  }
+  return false;
+}
+function closeModal(id){document.getElementById(id).classList.remove('open')}
+function openHelp(){document.getElementById('modalHelp').classList.add('open')}
+function openSymbol(){document.getElementById('modalSymbol').classList.add('open'); renderSymbols()}
+function renderSymbols(){
+  if(!S) return; const q=(document.getElementById('symSearch').value||'').toUpperCase();
+  const list=(S.symbols||[]).filter(s=>s.includes(q)).slice(0,200);
+  document.getElementById('symList').innerHTML=list.map(s=>'<div class=symItem onclick="pickSymbol(\''+s+'\')">'+s+'</div>').join('')||'<div class=small>No symbols</div>';
+}
+function pickSymbol(s){closeModal('modalSymbol'); if(webAppSend('symbol',{symbol:s})) return; ctl('symbol',{symbol:s})}
+function changeSymbol(){const v=(document.getElementById('symCustom').value||document.getElementById('symSelect').value||'').trim().toUpperCase(); if(!v) return; if(webAppSend('symbol',{symbol:v})) return; ctl('symbol',{symbol:v})}
+function openTF(){document.getElementById('modalTF').classList.add('open'); const tfs=[['1m',1],['5m',5],['15m',15],['1h',60],['4h',240],['1d',1440]]; document.getElementById('tfList').innerHTML=tfs.map(t=>'<button onclick="setTF('+t[1]+',\''+t[0]+'\')">'+t[0]+'</button>').join(' ')}
+function setTF(m,label){TF=m; document.getElementById('tfLabel').textContent=label; closeModal('modalTF'); render()}
+function toggleChartType(){chartType=chartType==='CANDLES'?'LINE':'CANDLES'; document.getElementById('btnChartType').textContent=chartType; render()}
+function setView(v){view=v; document.getElementById('viewChart').style.display=v==='chart'?'block':'none'; document.getElementById('viewGrid').style.display=v==='grid'?'block':'none'; document.getElementById('viewRegime').style.display=v==='regime'?'block':'none'; ['btnViewChart','btnViewGrid','btnViewRegime'].forEach(id=>document.getElementById(id).classList.remove('active')); document.getElementById(v==='chart'?'btnViewChart':v==='grid'?'btnViewGrid':'btnViewRegime').classList.add('active')}
+function openIndicator(){document.getElementById('modalInd').classList.add('open'); const names=['RSI','CCI','Stochastic','ADX','Momentum','MFI']; document.getElementById('indList').innerHTML=names.map(n=>'<button onclick="addInd(\''+n+'\')">'+n+'</button>').join(' ')}
+function addInd(n){if(!subPanels.includes(n)) subPanels.push(n); closeModal('modalInd'); render()}
+function toggleFvgPanel(){const el=document.getElementById('fvgList'); el.style.display=el.style.display==='none'?'block':'none'}
+function toggleBB(){showBB=!showBB; document.getElementById('btnBB').classList.toggle('active',showBB); render()}
+function toggleVol(){showVol=!showVol; document.getElementById('btnVol').classList.toggle('active',showVol); render()}
+function toggleArc(){showArc=!showArc; document.getElementById('btnArc').classList.toggle('active',showArc); render()}
+function ctl(action,params){
+  params=params||{};
+  if(webAppSend(action,params)) return Promise.resolve({});
+  return api('/api/control',{method:'POST',headers:{'Content-Type':'application/json','X-Dashboard-Token':token()},body:JSON.stringify(Object.assign({action:action,token:token()},params))}).then(r=>{document.getElementById('ctlResult').textContent='['+action+'] '+JSON.stringify(r).slice(0,800); fetchState(); return r}).catch(e=>{document.getElementById('ctlResult').textContent='Control error: '+e});
+}
+function placeOrder(){
+  const p={side:document.getElementById('otSide').value,lot:document.getElementById('otLot').value,sl:document.getElementById('otSL').value,tp:document.getElementById('otTP').value};
+  if(webAppSend('order',p)) return; api('/api/control',{method:'POST',headers:{'Content-Type':'application/json','X-Dashboard-Token':token()},body:JSON.stringify(Object.assign({action:'order',token:token()},p))}).then(r=>{document.getElementById('orderResult').textContent='SIMULATED: '+JSON.stringify(r).slice(0,600); fetchState()});
+}
+function addFvg(){const p={price:document.getElementById('fvgPrice').value,type:document.getElementById('fvgType').value}; ctl('fvg_add',p)}
+function openSettings(){
+  if(!S) return; document.getElementById('modalSettings').classList.add('open');
+  const st=S.settings||{}; const keys=['max','min','Cc','cC','Memory','safetyOffSwitch','StopLoss','TakeProfit','lot','slip','Commssion'];
+  document.getElementById('settingsForm').innerHTML=keys.map(k=>'<div class=row><label>'+k+'</label><input id=set_'+k+' value="'+esc(st[k]==null?'':st[k])+'"></div>').join('');
+}
+function saveSettings(){
+  const keys=['max','min','Cc','cC','Memory','safetyOffSwitch','StopLoss','TakeProfit','lot','slip','Commssion']; const p={};
+  keys.forEach(k=>{let v=document.getElementById('set_'+k).value; if(v==='true') v=true; else if(v==='false') v=false; p[k]=v});
+  if(webAppSend('apply_settings',p)) {closeModal('modalSettings'); return;} ctl('apply_settings',p).then(()=>closeModal('modalSettings'));
+}
+function aggregate(bars,mins){
+  if(mins<=1) return bars; const out=[]; let cur=null;
+  bars.forEach((b,i)=>{if(i%mins===0){if(cur) out.push(cur); cur={open:b.open,high:b.high,low:b.low,close:b.close,volume:b.volume,timestamp:b.timestamp}} else if(cur){cur.high=Math.max(cur.high,b.high); cur.low=Math.min(cur.low,b.low); cur.close=b.close; cur.volume+=b.volume}});
+  if(cur) out.push(cur); return out;
+}
+function bollinger(closes,period){
+  period=period||20; const out=[]; for(let i=0;i<closes.length;i++){if(i<period-1){out.push(null); continue} const w=closes.slice(i-period+1,i+1); const m=w.reduce((a,b)=>a+b,0)/period; const sd=Math.sqrt(w.reduce((a,b)=>a+(b-m)*(b-m),0)/period); out.push({mid:m,upper:m+2*sd,lower:m-2*sd})} return out;
+}
+function render(){
+  if(!S) return;
+  document.getElementById('symLabel').textContent=S.symbol||'?';
+  const cards=[['Symbol',S.symbol],['Price',S.price],['Regime',S.regime],['Tick',S.tick],['m / n', (S.m_count??S.m)+' / '+(S.n_count??S.n)+' @ h='+(S.h||'-')],['Signal',S.signal],['Provider',S.provider],['Bars',S.bars],['Signals',S.signals],['Open simulated orders',(S.orders||[]).length],['Paused',S.paused?'YES':'no']];
+  document.getElementById('cards').innerHTML=cards.map(c=>'<div class=card><div class=k>'+c[0]+'</div><div class=v>'+esc(c[1])+'</div></div>').join('');
+  const sel=document.getElementById('symSelect'); if(sel.options.length===0){sel.innerHTML=(S.symbols||[]).slice(0,200).map(s=>'<option>'+s+'</option>').join('')}
+  document.getElementById('chartHeader').textContent=(S.symbol||'')+'  |  Regime: '+(S.regime||'')+'  |  m/n: '+(S.m_count??S.m)+' / '+(S.n_count??S.n)+'  |  Signal: '+(S.signal||'');
+  // Grid
+  document.getElementById('gridBody').innerHTML=(S.ohlcv||[]).slice(-60).reverse().map(b=>'<tr><td>'+esc(b.timestamp)+'</td><td>'+b.open+'</td><td>'+b.high+'</td><td>'+b.low+'</td><td>'+b.close+'</td><td>'+b.volume+'</td></tr>').join('');
+  // Regime
+  document.getElementById('regimeBody').innerHTML=(S.regime_map||[]).slice(-40).map(r=>'<tr><td>'+r.index+'</td><td>'+esc(r.regime)+'</td><td>'+(r.k?'Y':'')+'</td><td>'+(r.l?'Y':'')+'</td><td>'+r.premium+'</td><td>'+r.discount+'</td><td>'+r.hh+'</td><td>'+r.ll+'</td></tr>').join('');
+  // Orders
+  document.getElementById('ordersBody').innerHTML=(S.orders||[]).map(o=>'<tr><td>#'+o.ticket+'</td><td>'+o.side+'</td><td>'+o.entry+'</td><td>'+o.sl+'</td><td>'+o.tp+'</td><td>'+o.lot+'</td><td>'+(o.pnl==null?'':o.pnl)+'</td><td><button onclick="ctl(\'close\',{ticket:'+o.ticket+'})">Close</button></td></tr>').join('')||'<tr><td colspan=8>No open simulated orders</td></tr>';
+  // Projection
+  const proj=S.projection||{}; const meta=proj.meta||{}; const path=proj.path||[]; document.getElementById('projMeta').innerHTML='Kind: '+esc(meta.kind||'-')+'<br>Horizon: '+esc(meta.horizon||path.length)+'<br>Price now: '+esc(proj.current_price||S.price)+'<br>Signal: '+esc(proj.signal_level||'')+'<br>Path end: '+(path.length?esc(path[path.length-1].price):'-')+'<br>Trigger: '+esc(proj.trigger||'')+'<br>Computed: '+esc(proj.computed_at||'');
+  // FVG
+  document.getElementById('fvgList').innerHTML=(S.fvg||[]).map(f=>'<div>'+esc(f.type)+' @ '+esc(f.price)+' <span class=small>('+esc(f.source||'')+')</span></div>').join('')||'<div class=small>No FVG lines</div>';
+  // Engine
+  const ss=S.signal_status||{}; document.getElementById('enginePanel').innerHTML='KC: '+ss.KC+' &middot; prime: '+ss.prime+' &middot; dime: '+ss.dime+' &middot; mem: '+ss.mem+' &middot; tag: '+ss.tag+' &middot; invert: '+ss.invert+' &middot; safety: '+ss.safety+'<br>on_track: '+ss.on_track_runs+' &middot; on_stand: '+ss.on_stand_runs+' &middot; trailing: '+(ss.trailing_stop_active?'active '+ss.trailing_stop_price:'-')+'<br>provider: '+esc(S.provider)+' &middot; volume: '+esc(ss.volume||'')+' &middot; updated: '+esc(S.updated);
+  document.getElementById('botLog').innerHTML=(S.bot_log||[]).slice(-20).reverse().map(e=>'<div class=small>'+esc(e.ts)+' ['+esc(e.source)+'] '+esc(e.text)+' '+esc(e.result||'')+'</div>').join('')||'<div class=small>No bot relay activity yet. Send /help to the bot.</div>';
+  document.getElementById('toastStack').innerHTML=(S.recent||[]).slice(-20).reverse().map(t=>'<div class=toast>'+esc(JSON.stringify(t))+'</div>').join('');
+  drawChart(); drawSubPanels();
+}
+function drawChart(){
+  const cv=document.getElementById('chartCanvas'); const ctx=cv.getContext('2d'); ctx.clearRect(0,0,cv.width,cv.height);
+  let bars=aggregate(S.ohlcv||[],TF); if(!bars.length){ctx.fillStyle='#aaccff'; ctx.fillText('Waiting for OHLCV...',20,40); return}
+  let prices=[]; bars.forEach(b=>{prices.push(b.high,b.low)}); (S.fvg||[]).forEach(f=>prices.push(parseFloat(f.price))); if(showArc && S.projection && S.projection.path) S.projection.path.forEach(p=>prices.push(parseFloat(p.price)));
+  let mn=Math.min.apply(null,prices), mx=Math.max.apply(null,prices); if(mx===mn){mx=mn+1} const pad=(mx-mn)*0.08; mn-=pad; mx+=pad;
+  const W=cv.width, H=cv.height, volH=showVol?50:0, plotH=H-volH-10;
+  function y(p){return 10+(mx-p)/(mx-mn)*plotH}
+  function x(i){return (i+0.5)/Math.max(bars.length,1)*W}
+  // grid
+  ctx.strokeStyle='#1a2440'; ctx.beginPath(); for(let i=0;i<5;i++){const yy=10+i*plotH/4; ctx.moveTo(0,yy); ctx.lineTo(W,yy)} ctx.stroke();
+  // volume
+  if(showVol){let mv=Math.max.apply(null,bars.map(b=>b.volume||0))||1; bars.forEach((b,i)=>{ctx.fillStyle=b.close>=b.open?'#0000ff':'#ff0000'; const h=(b.volume||0)/mv*volH; ctx.fillRect(x(i)-W/bars.length*0.4,H-volH,h,W/bars.length*0.8)})}
+  // Bollinger
+  if(showBB){const bb=bollinger(bars.map(b=>b.close),20); ctx.strokeStyle='#ffaa44'; ctx.setLineDash([]); ['upper','mid','lower'].forEach(k=>{ctx.beginPath(); bb.forEach((v,i)=>{if(!v) return; const yy=y(v[k]); if(i===0) ctx.moveTo(x(i),yy); else ctx.lineTo(x(i),yy)}); ctx.stroke()})}
+  // candles / line
+  bars.forEach((b,i)=>{const cx=x(i), bw=Math.max(2,W/bars.length*0.7);
+    if(chartType==='LINE'){ctx.strokeStyle='#44ddff'; ctx.beginPath(); if(i>0) ctx.moveTo(x(i-1),y(bars[i-1].close)); else ctx.moveTo(cx,y(b.close)); ctx.lineTo(cx,y(b.close)); ctx.stroke(); return}
+    ctx.strokeStyle=b.close>=b.open?'#0000ff':'#ff0000'; ctx.fillStyle=ctx.strokeStyle; ctx.beginPath(); ctx.moveTo(cx,y(b.high)); ctx.lineTo(cx,y(b.low)); ctx.stroke(); ctx.fillRect(cx-bw/2,y(Math.max(b.open,b.close)),bw,Math.max(1,Math.abs(y(b.open)-y(b.close))))});
+  // FVG
+  (S.fvg||[]).forEach(f=>{const p=parseFloat(f.price); ctx.strokeStyle=(f.type==='top'?'#4488ff':'#ff4466'); ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(0,y(p)); ctx.lineTo(W,y(p)); ctx.stroke(); ctx.setLineDash([])});
+  // Arc projection
+  if(showArc && S.projection && S.projection.path && S.projection.path.length){ctx.strokeStyle='#aa66ff'; ctx.setLineDash([5,4]); ctx.beginPath(); const startX=x(bars.length-1); const lastP=parseFloat(bars[bars.length-1].close); ctx.moveTo(startX,y(lastP)); S.projection.path.forEach((pt,i)=>{ctx.lineTo(startX+(i+1)/S.projection.path.length*W*0.35, y(parseFloat(pt.price)))}); ctx.stroke(); ctx.setLineDash([])}
+  // crosshair
+  if(cross.x!=null){ctx.strokeStyle='#6688aa'; ctx.setLineDash([3,3]); ctx.beginPath(); ctx.moveTo(cross.x,0); ctx.lineTo(cross.x,H); ctx.moveTo(0,cross.y); ctx.lineTo(W,cross.y); ctx.stroke(); ctx.setLineDash([])}
+}
+function drawSubPanels(){
+  const stack=document.getElementById('subPanelStack'); stack.innerHTML='';
+  subPanels.forEach(name=>{const div=document.createElement('div'); div.className='panel'; div.innerHTML='<b>'+name+'</b> <button onclick="subPanels=subPanels.filter(x=>x!==\''+name+'\');render()">Remove</button><canvas width=900 height=90></canvas>'; stack.appendChild(div); const cv=div.querySelector('canvas'); const ctx=cv.getContext('2d'); const series=(S.indicators||{})[name]||[]; if(!series.length) return; const mn=Math.min.apply(null,series), mx=Math.max.apply(null,series)||mn+1; ctx.strokeStyle='#44ffcc'; ctx.beginPath(); series.forEach((v,i)=>{const xx=i/Math.max(series.length-1,1)*cv.width; const yy=10+(mx-v)/(mx-mn)*70; if(i===0) ctx.moveTo(xx,yy); else ctx.lineTo(xx,yy)}); ctx.stroke()});
+}
+document.getElementById('chartCanvas').addEventListener('mousemove',e=>{const r=e.target.getBoundingClientRect(); cross.x=(e.clientX-r.left)/r.width*900; cross.y=(e.clientY-r.top)/r.height*320; const bars=aggregate(S?S.ohlcv||[]:[],TF); const idx=Math.floor(cross.x/900*bars.length); const b=bars[idx]; document.getElementById('crosshairReadout').textContent=b?('OHLC: '+b.open+' / '+b.high+' / '+b.low+' / '+b.close+'  Vol: '+b.volume):'Hover chart'; drawChart()});
+function fetchState(){return api('/api/state').then(s=>{S=s; render()}).catch(e=>{document.getElementById('connBadge').textContent='state fetch failed: '+e})}
+if(isWebApp()){document.getElementById('webappNote').textContent='Telegram WebApp detected (initData present). Tick Send via Telegram WebApp to route commands as web_app_data.'; document.getElementById('chkWebApp').checked=true}
+fetchState(); setInterval(fetchState,5000);
+</script>
+"""
 
 class _H(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
-    def _send(self, code, body, ctype):
-        b = body.encode() if isinstance(body, str) else body
-        self.send_response(code); self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(b))); self.send_header("Cache-Control", "no-store")
-        self.end_headers(); self.wfile.write(b)
-    def do_GET(self):
-        if self.path in ("/", "/index.html"): self._send(200, HTML, "text/html; charset=utf-8")
-        elif self.path == "/api/state": self._send(200, json.dumps(_state(), default=str), "application/json")
-        elif self.path == "/health": self._send(200, '{"ok":true,"dashboard":"twa-like","host":"127.0.0.1","simulated":true,"bot_relay":"getUpdates-polling"}', "application/json")
-        else: self._send(404, '{"error":"not found"}', "application/json")
-    def do_POST(self):
-        if self.path != "/api/control":
-            self._send(405, '{"error":"POST not allowed"}', "application/json"); return
-        if not CONTROLS_ENABLED:
-            self._send(403, '{"error":"controls_disabled","detail":"Set ENABLE_DASHBOARD_CONTROLS=1 and DASHBOARD_TOKEN"}', "application/json"); return
-        try: body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0) or 0) or b"{}")
-        except Exception: body = {}
-        import hmac as _hmac
-        tok = str(body.get("token") or self.headers.get("X-Dashboard-Token") or "")
-        if not DASHBOARD_TOKEN or not _hmac.compare_digest(tok, DASHBOARD_TOKEN):
-            self._send(403, '{"error":"bad_token"}', "application/json"); return
-        action = str(body.get("action") or "")
-        eng = ENGINE
-        if eng is None: self._send(500, '{"error":"engine not started"}', "application/json"); return
+    def log_message(self, fmt, *args):
+        return
+    def _send_json(self, code, payload):
+        body = json.dumps(payload, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def _read_json(self):
         try:
-            # Shared handler in main.py is authoritative; fall back to local dispatch if main was not used.
-            try:
-                import __main__ as _m
-                if hasattr(_m, "_execute_control"):
-                    out = _m._execute_control(action, body, source="dashboard", engine=eng)
-                    self._send(200, json.dumps(out, default=str), "application/json"); return
-            except Exception: pass
-            if action == "pause": PAUSED["paused"] = True; out = {"ok": True, "paused": True}
-            elif action == "resume": PAUSED["paused"] = False; out = {"ok": True, "paused": False}
-            elif action == "symbol": out = eng.change_symbol(str(body.get("symbol") or "").strip().upper())
-            elif action == "projection": eng._project_arc_length(trigger="manual_refresh"); out = {"ok": True, "trigger": "manual_refresh"}
-            elif action == "test_push":
-                import __main__ as _m2; _m2._emit_toast("signal", {"type": "BUY", "price": str(eng.state.price), "m": 0, "n": 0, "h": 0, "regime": "test", "tick": eng.state.tick}); out = {"ok": True}
-            elif action == "order": out = eng.place_order(str(body.get("side") or "BUY").upper(), __import__("decimal").Decimal(str(body.get("lot") or "0.01")), __import__("decimal").Decimal(str(body.get("sl") or "0")), __import__("decimal").Decimal(str(body.get("tp") or "0")))
-            elif action == "close": out = eng.close_order(all=True) if body.get("all") else eng.close_order(ticket=int(body.get("ticket")))
-            elif action == "apply_settings": out = eng.apply_settings(dict(body.get("settings") or body))
-            else: out = {"error": "unknown_action", "action": action}
-        except Exception as e: out = {"error": str(e)}
-        self._send(200, json.dumps(out, default=str), "application/json")
-    def do_PUT(self): self._send(405, '{"error":"read-only"}', "application/json")
-    do_DELETE = do_PUT; do_PATCH = do_PUT
+            n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            n = 0
+        if not n:
+            return {}
+        try:
+            return json.loads(self.rfile.read(n).decode() or "{}")
+        except Exception:
+            return {}
+    def _check_control_auth(self, body):
+        if not CONTROLS_ENABLED:
+            return False
+        import hmac
+        tok = str(body.get("token") or self.headers.get("X-Dashboard-Token") or "")
+        if not DASHBOARD_TOKEN:
+            return False
+        return hmac.compare_digest(tok, DASHBOARD_TOKEN)
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        try:
+            if path == "/":
+                body = HTML.encode()
+                self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body); return
+            if path == "/health":
+                self._send_json(200, {"ok": True, "dashboard": "twa-like", "simulated": True, "bot_relay": "getUpdates-polling"}); return
+            if path == "/api/state":
+                self._send_json(200, _state()); return
+            if path == "/toasts":
+                self._send_json(200, {"toasts": _toast_list(), "count": len(_toast_list()), "simulated": True}); return
+            if path == "/signals":
+                st = _state(); self._send_json(200, {"signals": (st.get("signal_status") or {}), "recent": st.get("recent"), "simulated": True}); return
+            if path == "/ohlcv":
+                self._send_json(200, {"ohlcv": _ohlcv_list(200), "simulated": True}); return
+            if path == "/fvg":
+                self._send_json(200, {"fvg": _fvg_list(), "simulated": True}); return
+            if path == "/indicators":
+                from urllib.parse import urlparse, parse_qs
+                qs = parse_qs(urlparse(self.path).query); name = (qs.get("name") or ["RSI"])[0]
+                series = []
+                try:
+                    if ENGINE is not None:
+                        series = ENGINE.get_indicator_series(name, 80)
+                except Exception:
+                    pass
+                self._send_json(200, {"name": name, "series": series, "simulated": True}); return
+            if path == "/regime-map":
+                st = _state(); self._send_json(200, {"regime_map": st.get("regime_map"), "simulated": True}); return
+            if path == "/miniapp-state":
+                self._send_json(200, _state()); return
+            if path == "/log":
+                self._send_json(200, {"log": _log_list(), "simulated": True}); return
+            if path == "/status":
+                self._send_json(200, _do_control("status", {})); return
+            if path == "/orders":
+                self._send_json(200, _do_control("orders", {})); return
+            if path == "/settings":
+                self._send_json(200, _do_control("settings", {})); return
+            if path == "/projection":
+                self._send_json(200, _do_control("projection", {})); return
+            if path == "/diagnostics":
+                st = _state(); self._send_json(200, {"diagnostics": st.get("signal_status"), "symbol": st.get("symbol"), "price": st.get("price"), "provider": st.get("provider"), "simulated": True}); return
+            if path == "/handshake":
+                self._send_json(200, {"ok": True, "simulated": True, "dashboard": "twa-like", "bot_relay": "getUpdates-polling"}); return
+            self._send_json(404, {"error": "not_found", "path": path})
+        except Exception as e:
+            self._send_json(500, {"error": str(e)})
+    def do_POST(self):
+        path = self.path.split("?")[0]
+        body = self._read_json()
+        try:
+            if path == "/api/control":
+                if not self._check_control_auth(body):
+                    self._send_json(403, {"error": "controls_disabled_or_bad_token", "hint": "Set ENABLE_DASHBOARD_CONTROLS=1 and DASHBOARD_TOKEN, then send token in body or X-Dashboard-Token header."}); return
+                action = body.get("action", "")
+                params = {k: v for k, v in body.items() if k not in ("action", "token")}
+                self._send_json(200, _do_control(action, params)); return
+            if path == "/projection/refresh":
+                if not self._check_control_auth(body):
+                    self._send_json(403, {"error": "controls_disabled_or_bad_token"}); return
+                self._send_json(200, _do_control("projection", {})); return
+            if path == "/symbol":
+                if not self._check_control_auth(body):
+                    self._send_json(403, {"error": "controls_disabled_or_bad_token"}); return
+                self._send_json(200, _do_control("symbol", body)); return
+            if path in ("/orders", "/order"):
+                if not self._check_control_auth(body):
+                    self._send_json(403, {"error": "controls_disabled_or_bad_token"}); return
+                self._send_json(200, _do_control("order", body)); return
+            self._send_json(404, {"error": "not_found", "path": path})
+        except Exception as e:
+            self._send_json(500, {"error": str(e)})
+    def do_OPTIONS(self):
+        self.send_response(200); self.send_header("Access-Control-Allow-Origin", "*"); self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"); self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Dashboard-Token"); self.end_headers()
 
 def start(engine, port=8080, controls=False, token=""):
-    global ENGINE, CONTROLS_ENABLED, DASHBOARD_TOKEN, SYMBOL_MAP; ENGINE = engine; CONTROLS_ENABLED = bool(controls); DASHBOARD_TOKEN = str(token or "")
+    global ENGINE, CONTROLS_ENABLED, DASHBOARD_TOKEN, SYMBOL_MAP, SYMBOL
+    ENGINE = engine
+    CONTROLS_ENABLED = bool(controls)
+    DASHBOARD_TOKEN = str(token or "")
     try:
-        import __main__ as m
-        globals()["_TOAST_BUFFER"] = getattr(m, "_TOAST_BUFFER", [])
-        globals()["SYMBOL"] = getattr(m, "SYMBOL", "?")
-        globals()["SYMBOL_MAP"] = getattr(m, "SYMBOL_MAP", {})
-    except Exception: pass
-    srv = ThreadingHTTPServer(("127.0.0.1", int(port)), _H)
-    threading.Thread(target=srv.serve_forever, name="aei-dashboard", daemon=True).start()
-    return srv
+        import __main__ as _m
+        SYMBOL_MAP = getattr(_m, "SYMBOL_MAP", {}) or {}
+        SYMBOL = getattr(_m, "SYMBOL", "BTC-USD")
+    except Exception:
+        pass
+    server = ThreadingHTTPServer(("127.0.0.1", int(port)), _H)
+    t = threading.Thread(target=server.serve_forever, name="aei-dashboard", daemon=True)
+    t.start()
+    return server

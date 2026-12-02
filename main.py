@@ -2,18 +2,12 @@
 # -*- coding: utf-8 -*-
 """
 AE EA - Single Repo (main.py)
-Single repo, one process, no webhook, no public server, no worker agent.
-Bot is the relay: outbound pushes via sendMessage, inbound commands via
-outbound-HTTPS getUpdates polling (no inbound port, works on ephemeral sandbox).
+Single repo, one process, no worker agent, no webhook. Telegram bot is the relay.
 
 - Feed: direct Kraken -> Binance -> CoinGecko -> Yahoo (crypto),
   Stooq -> Yahoo (equities/futures), Yahoo (FX/indices). No Cloudflare Worker.
-- Telegram: POST sendMessage for pushes + GET getUpdates polling for inbound
-  commands / callback queries / WebApp web_app_data. No webhook, no inbound port.
-  The bound chat is the relay: dashboard user sends to the bot in Telegram,
-  this process polls getUpdates, executes via the shared _execute_control(),
-  and pushes the result back to the same chat. Dashboard (loopback) calls the
-  same _execute_control() directly, so bot input and client-side input converge.
+- Telegram: outbound-only POST to https://api.telegram.org/bot<token>/sendMessage
+  via stdlib urllib. Inbound via getUpdates polling (outbound HTTPS, no inbound port).
 - Credentials: TELEGRAM_BOT_TOKEN is prompt-only, every run (hidden via
   getpass), exported in memory for this run only, NEVER written to disk.
   All other vars (TELEGRAM_CHAT_ID, SYMBOL, UPDATE_INTERVAL, ENABLE_DASHBOARD,
@@ -26,8 +20,6 @@ outbound-HTTPS getUpdates polling (no inbound port, works on ephemeral sandbox).
   line after EVERY iteration so it stays ahead of the cursor.
 - Engine / indicators / execution / FVG / arc projection: unchanged in behaviour
   from the audited port. De-duplicated: every top-level def/class appears once.
-- Execution is SIMULATED: no broker, no MT4 OrderSend. Orders live only in
-  memory (Order list). Every execution push / UI label says SIMULATED.
 """
 __version__ = "final"
 
@@ -1386,6 +1378,7 @@ def _format_push_message(kind: str, payload: Dict[str, Any]) -> Optional[str]:
             f"*m/n:* {_md_escape(payload.get('m'))}/{_md_escape(payload.get('n'))} @ h={_md_escape(payload.get('h'))}\n"
             f"*ℛ_regime:* {_md_escape(payload.get('regime', '—'))}\n"
             f"*Tick:* {_md_escape(payload.get('tick', '—'))}\n"
+            f"*Execution:* SIMULATED - no broker, no real fill\n"
             f"💎 Natalia Tanyatia"
         )
     if kind == "execution":
@@ -1410,7 +1403,7 @@ def _format_push_message(kind: str, payload: Dict[str, Any]) -> Optional[str]:
             f"*Ticket:* {_md_escape(ticket_str)}\n"
             f"*Price:* `{_md_escape(payload.get('price'))}`\n"
             f"*Tick:* {_md_escape(payload.get('tick', '—'))}{reason_str}\n"
-            f"*Execution:* SIMULATED (no broker)\n"
+            f"*Execution:* SIMULATED - no broker, no real fill\n"
             f"💎 Natalia Tanyatia"
         )
     if kind == "fvg":
@@ -1422,6 +1415,7 @@ def _format_push_message(kind: str, payload: Dict[str, Any]) -> Optional[str]:
             f"*Type:* {arrow} {_md_escape(fvg_type)}\n"
             f"*Price:* `{_md_escape(payload.get('price'))}`\n"
             f"*Idx:* {_md_escape(payload.get('idx', '—'))}\n"
+            f"*Execution:* SIMULATED\n"
             f"💎 Natalia Tanyatia"
         )
     if kind == "alert":
@@ -1440,12 +1434,12 @@ def _format_push_message(kind: str, payload: Dict[str, Any]) -> Optional[str]:
         return (
             f"{emoji} *ÆEA {_md_escape(cs_sub)}*\n"
             + "\n".join(body_lines)
-            + "\n💎 Natalia Tanyatia"
+            + "\n*Execution:* SIMULATED\n💎 Natalia Tanyatia"
         )
     return None
 
 def _send_via_bot_api(text: str) -> bool:
-    """Telegram send. One POST to Bot API sendMessage. Inbound is separate: getUpdates polling in _bot_relay_loop()."""
+    """Telegram send. One POST to Bot API sendMessage. Inbound is separate: getUpdates polling."""
     token = _ACTIVE_TOKEN or TELEGRAM_BOT_TOKEN_ENV
     chat = _ACTIVE_CHAT or TELEGRAM_CHAT_ID_ENV
     if not token or not chat:
@@ -1502,205 +1496,6 @@ def _ensure_push_worker() -> None:
         t = threading.Thread(target=_push_worker_loop, name="aei-push-worker", daemon=True)
         t.start()
         _PUSH_WORKER_STARTED = True
-
-# ============================================================================
-# BOT RELAY (inbound) + SHARED CONTROL HANDLER
-# Constraint-locked: one handler for BOTH input paths.
-#   Path A (inside client side): dashboard POST /api/control -> _execute_control()
-#   Path B (bot): Telegram message / callback / web_app_data -> getUpdates poll
-#       -> _bot_handle_text() -> _execute_control()
-# No webhook, no inbound port. getUpdates is outbound HTTPS polling, so it
-# works from an ephemeral Cloud Shell sandbox. Bot never receives a public URL.
-# ============================================================================
-_BOT_ENGINE = None
-_BOT_OFFSET = 0
-_BOT_RELAY_STARTED = False
-_BOT_RELAY_LOCK = threading.Lock()
-_BOT_COMMAND_LOG = deque(maxlen=50)
-_PAUSED_FALLBACK = {"paused": False}
-
-def _bot_log(source, text, result):
-    try:
-        _BOT_COMMAND_LOG.append({"ts": datetime.now().isoformat(timespec="seconds"), "source": str(source), "text": str(text)[:300], "result": str(result)[:300]})
-    except Exception:
-        pass
-
-def _set_bot_engine(engine):
-    global _BOT_ENGINE
-    _BOT_ENGINE = engine
-
-def _set_paused(v):
-    _PAUSED_FALLBACK["paused"] = bool(v)
-    try:
-        import dashboard as _dm
-        _dm.PAUSED["paused"] = bool(v)
-    except Exception:
-        pass
-
-def _execute_control(action, params=None, source="unknown", engine=None):
-    """Shared control handler. Dashboard and bot both call this. Returns dict."""
-    params = dict(params or {})
-    eng = engine or _BOT_ENGINE
-    if eng is None:
-        return {"error": "engine_not_started"}
-    a = str(action or "").strip().lower()
-    try:
-        if a in ("pause",):
-            _set_paused(True); return {"ok": True, "paused": True, "source": source}
-        if a in ("resume", "unpause"):
-            _set_paused(False); return {"ok": True, "paused": False, "source": source}
-        if a in ("symbol", "change_symbol"):
-            sym = str(params.get("symbol") or "").strip().upper()
-            if not sym: return {"error": "symbol_required"}
-            out = eng.change_symbol(sym); out["source"] = source; return out
-        if a in ("projection", "refresh_projection"):
-            eng._project_arc_length(trigger="manual_refresh")
-            return {"ok": True, "trigger": "manual_refresh", "source": source}
-        if a in ("test_push", "testpush", "test"):
-            _emit_toast("signal", {"type": "BUY", "price": str(eng.state.price), "m": 0, "n": 0, "h": 0, "regime": "test", "tick": eng.state.tick})
-            return {"ok": True, "detail": "test push queued (check Telegram)", "source": source}
-        if a in ("orders", "list_orders"):
-            return {"ok": True, "simulated": True, "orders": eng.list_orders(), "source": source}
-        if a in ("order", "place_order", "buy", "sell"):
-            side = str(params.get("side") or ("BUY" if a == "buy" else "SELL" if a == "sell" else "")).upper()
-            if side not in ("BUY", "SELL"): return {"error": "invalid_side"}
-            try:
-                lot = Decimal(str(params.get("lot") or "0.01")); sl = Decimal(str(params.get("sl") or "0")); tp = Decimal(str(params.get("tp") or "0"))
-            except Exception: return {"error": "invalid_lot_sl_tp"}
-            out = eng.place_order(side, lot, sl, tp); out["simulated"] = True; out["source"] = source; return out
-        if a in ("close", "close_order"):
-            if params.get("all") in (True, "true", "1", 1):
-                out = eng.close_order(all=True)
-            else:
-                try: ticket = int(params.get("ticket"))
-                except Exception: return {"error": "ticket_required"}
-                out = eng.close_order(ticket=ticket)
-            out["simulated"] = True; out["source"] = source; return out
-        if a in ("settings", "get_settings"):
-            return {"ok": True, "settings": eng.get_settings(), "source": source}
-        if a in ("apply_settings", "set_settings"):
-            out = eng.apply_settings(dict(params.get("settings") or params)); out["source"] = source; return out
-        if a in ("status", "state"):
-            st = eng.state
-            idx = st.Z - (st.y + 1) if hasattr(st, "Z") else -1
-            regime = st.Regime[idx] if 0 <= idx < len(st.Regime) else "Unknown"
-            return {"ok": True, "symbol": globals().get("SYMBOL", "?"), "price": str(st.price), "regime": str(regime), "tick": int(st.tick), "provider": str(getattr(st, "last_provider", "")), "open_orders": len(eng.list_orders()), "simulated": True, "paused": bool(_PAUSED_FALLBACK["paused"]), "source": source}
-        if a in ("help", "start"):
-            return {"ok": True, "help": "/status /symbol SYM /pause /resume /projection /orders /order BUY|SELL [lot] [sl] [tp] /close [ticket|all] /settings /test_push — execution is SIMULATED (no broker).", "source": source}
-        return {"error": "unknown_action", "action": a}
-    except Exception as e:
-        return {"error": str(e), "action": a}
-
-def _bot_get_updates():
-    token = _ACTIVE_TOKEN or TELEGRAM_BOT_TOKEN_ENV
-    if not token: return []
-    global _BOT_OFFSET
-    url = f"https://api.telegram.org/bot{token}/getUpdates?offset={_BOT_OFFSET}&timeout=5&limit=20"
-    try:
-        with urllib.request.urlopen(url, timeout=12) as r:
-            body = json.loads(r.read().decode())
-    except Exception as e:
-        logger.warning(f"Bot relay getUpdates failed: {e}"); return []
-    out = []
-    for u in body.get("result") or []:
-        _BOT_OFFSET = int(u.get("update_id", 0)) + 1
-        out.append(u)
-    return out
-
-def _bot_handle_text(text, chat_id=None, source="bot"):
-    """Parse one inbound bot text / callback / web_app_data payload. Returns reply dict or None."""
-    if text is None: return None
-    t = str(text).strip()
-    if not t: return None
-    # JSON relay format: {"action":"symbol","symbol":"ETH-USD"} or {"action":"order","side":"BUY",...}
-    if t.startswith("{"):
-        try:
-            d = json.loads(t); a = d.get("action") or d.get("cmd") or ""
-            res = _execute_control(a, d, source=source); _bot_log(source, t, res); return res
-        except Exception as e:
-            res = {"error": f"bad_json: {e}"}; _bot_log(source, t, res); return res
-    if t.startswith("/"):
-        parts = t.split(); cmd = parts[0].lstrip("/").split("@")[0].lower(); args = parts[1:]
-        if cmd in ("start", "help"): res = _execute_control("help", {}, source=source)
-        elif cmd == "status": res = _execute_control("status", {}, source=source)
-        elif cmd == "symbol": res = _execute_control("symbol", {"symbol": args[0] if args else ""}, source=source)
-        elif cmd in ("pause", "resume"): res = _execute_control(cmd, {}, source=source)
-        elif cmd in ("projection", "refresh"): res = _execute_control("projection", {}, source=source)
-        elif cmd in ("orders", "positions"): res = _execute_control("orders", {}, source=source)
-        elif cmd in ("order", "buy", "sell"):
-            side = "BUY" if cmd == "buy" else "SELL" if cmd == "sell" else (args[0].upper() if args else "")
-            rest = args[1:] if cmd == "order" else args
-            p = {"side": side}
-            if len(rest) > 0: p["lot"] = rest[0]
-            if len(rest) > 1: p["sl"] = rest[1]
-            if len(rest) > 2: p["tp"] = rest[2]
-            res = _execute_control("order", p, source=source)
-        elif cmd == "close":
-            if args and str(args[0]).lower() == "all": res = _execute_control("close", {"all": True}, source=source)
-            elif args: res = _execute_control("close", {"ticket": args[0]}, source=source)
-            else: res = {"error": "usage: /close <ticket|all>"}
-        elif cmd == "settings": res = _execute_control("settings", {}, source=source)
-        elif cmd in ("test_push", "testpush", "test"): res = _execute_control("test_push", {}, source=source)
-        else: res = {"error": "unknown_command", "command": cmd}
-        _bot_log(source, t, res); return res
-    low = t.lower()
-    if low in ("pause", "resume", "status", "orders", "help"): 
-        res = _execute_control(low, {}, source=source); _bot_log(source, t, res); return res
-    return None
-
-def _bot_format_reply(res):
-    if not isinstance(res, dict): return str(res)
-    if res.get("error"): return f"AE EA relay: error {res.get('error')} {res.get('command','')} {res.get('action','')}"
-    if "help" in res: return "AE EA relay (SIMULATED execution, no broker)\n" + res["help"]
-    if "orders" in res:
-        o = res["orders"]
-        if not o: return "AE EA relay: no open SIMULATED orders."
-        return "AE EA relay: open SIMULATED orders:\n" + "\n".join(f"#{x['ticket']} {x['side']} @ {x['entry']} lot {x['lot']} PnL {x.get('pnl')} SL {x['sl']} TP {x['tp']}" for x in o)
-    if "settings" in res: return "AE EA relay settings: " + json.dumps(res["settings"])
-    if res.get("ticket") is not None: return f"AE EA relay: SIMULATED order placed #{res['ticket']} {res.get('side')} @ {res.get('entry')} (no broker)"
-    if "closed" in res: return f"AE EA relay: SIMULATED closed {res['closed']}"
-    if res.get("paused") is not None: return f"AE EA relay: paused={res['paused']}"
-    if "price" in res and "symbol" in res: return f"AE EA relay: {res['symbol']} price {res['price']} regime {res.get('regime')} tick {res.get('tick')} open SIMULATED orders {res.get('open_orders')}"
-    return "AE EA relay: " + json.dumps(res)[:800]
-
-def _bot_relay_loop():
-    while True:
-        try:
-            token = _ACTIVE_TOKEN or TELEGRAM_BOT_TOKEN_ENV
-            chat = str(_ACTIVE_CHAT or TELEGRAM_CHAT_ID_ENV or "").strip()
-            if not token or not chat:
-                time.sleep(5); continue
-            for u in _bot_get_updates():
-                try:
-                    msg = u.get("message") or {}
-                    cb = u.get("callback_query") or {}
-                    if cb:
-                        data = cb.get("data") or ""; cid = str((cb.get("message") or {}).get("chat", {}).get("id", ""))
-                        if chat and cid and cid != chat: continue
-                        res = _bot_handle_text(data, chat_id=cid, source="bot_callback")
-                        if res is not None: _send_via_bot_api(_bot_format_reply(res))
-                        continue
-                    if not msg: continue
-                    cid = str(msg.get("chat", {}).get("id", ""))
-                    if chat and cid and cid != chat: continue
-                    wad = msg.get("web_app_data") or {}
-                    text = wad.get("data") if wad else msg.get("text")
-                    if text is None: continue
-                    res = _bot_handle_text(text, chat_id=cid, source="bot_webapp" if wad else "bot")
-                    if res is not None: _send_via_bot_api(_bot_format_reply(res))
-                except Exception as e:
-                    logger.warning(f"Bot relay update error: {e}")
-        except Exception as e:
-            logger.warning(f"Bot relay loop error: {e}")
-        time.sleep(1)
-
-def _ensure_bot_relay() -> None:
-    global _BOT_RELAY_STARTED
-    if _BOT_RELAY_STARTED: return
-    with _BOT_RELAY_LOCK:
-        if _BOT_RELAY_STARTED: return
-        threading.Thread(target=_bot_relay_loop, name="aei-bot-relay", daemon=True).start()
-        _BOT_RELAY_STARTED = True
 
 def _emit_toast(kind: str, payload: Dict[str, Any]) -> int:
     global _TOAST_SEQ, _TOAST_FIRST_AVAILABLE_SEQ, _TOAST_BUFFER
@@ -5627,6 +5422,348 @@ class AEEA_Engine:
             "trigger": st.projection_trigger,
         }
 
+
+# ============================================================================
+# BOT RELAY - getUpdates POLLING + SHARED CONTROL HANDLER (P0)
+# Single handler for both input paths:
+#   Path A: dashboard -> _execute_control(..., source="dashboard")
+#   Path B: Telegram  -> _bot_handle_text() / callback / web_app_data
+#                      -> _execute_control(..., source="bot"/"bot_callback"/"bot_webapp")
+# Only the bound chat (TELEGRAM_CHAT_ID) is accepted for bot input.
+# ============================================================================
+_BOT_OFFSET = 0
+_BOT_LOG = deque(maxlen=100)
+_BOT_LOG_LOCK = threading.Lock()
+_BOT_POLL_THREAD = None
+_BOT_POLL_RUNNING = False
+
+def _bot_log(source: str, text: str, result: Any = None) -> None:
+    entry = {"ts": datetime.now().isoformat(timespec="seconds"), "source": str(source), "text": str(text)[:500], "result": str(result)[:500] if result is not None else ""}
+    with _BOT_LOG_LOCK:
+        _BOT_LOG.append(entry)
+
+def _bot_bound_chat_id() -> str:
+    return str(_ACTIVE_CHAT or TELEGRAM_CHAT_ID_ENV or os.getenv("TELEGRAM_CHAT_ID", "") or "").strip()
+
+def _bot_is_bound_chat(chat_id: Any) -> bool:
+    bound = _bot_bound_chat_id()
+    if not bound:
+        return False
+    return str(chat_id).strip() == bound
+
+def _parse_decimal(v: Any, default: str = "0") -> Decimal:
+    try:
+        if v is None or str(v).strip() == "":
+            return Decimal(str(default))
+        return Decimal(str(v))
+    except Exception:
+        return Decimal(str(default))
+
+def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, source: str = "dashboard", engine: Any = None) -> Dict[str, Any]:
+    """Shared control handler. Dashboard and Telegram both go through here."""
+    params = dict(params or {})
+    action = str(action or "").strip().lower()
+    _bot_log(source, f"{action} {params}")
+    eng = engine
+    if eng is None:
+        try:
+            import dashboard as _dm
+            eng = getattr(_dm, "ENGINE", None)
+        except Exception:
+            eng = None
+    # Actions that do not need the engine
+    if action == "pause":
+        try:
+            import dashboard as _dm2
+            _dm2.PAUSED["paused"] = True
+        except Exception:
+            pass
+        return {"ok": True, "paused": True, "simulated": True}
+    if action == "resume":
+        try:
+            import dashboard as _dm2
+            _dm2.PAUSED["paused"] = False
+        except Exception:
+            pass
+        return {"ok": True, "paused": False, "simulated": True}
+    if action in ("help", "/help"):
+        return {"ok": True, "help": "/help /status /symbol SYM /pause /resume /projection /orders /order BUY|SELL [lot] [sl] [tp] /close <ticket|all> /settings /test_push - all SIMULATED", "simulated": True}
+    if action == "status":
+        if eng is None:
+            return {"ok": True, "simulated": True, "engine": "not_started"}
+        try:
+            st = eng.get_signal_status()
+        except Exception as e:
+            st = {"error": str(e)}
+        try:
+            orders = eng.list_orders()
+        except Exception:
+            orders = []
+        try:
+            settings = eng.get_settings()
+        except Exception:
+            settings = {}
+        try:
+            paused = bool(__import__("dashboard").PAUSED.get("paused", False))
+        except Exception:
+            paused = False
+        return {"ok": True, "simulated": True, "symbol": SYMBOL, "price": str(getattr(eng.state, "price", "")), "paused": paused, "signal_status": st, "orders": orders, "settings": settings}
+    if eng is None:
+        return {"error": "engine not started", "simulated": True}
+    try:
+        if action == "pause":
+            try:
+                import dashboard as _dm2
+                _dm2.PAUSED["paused"] = True
+            except Exception:
+                pass
+            return {"ok": True, "paused": True, "simulated": True}
+        if action == "resume":
+            try:
+                import dashboard as _dm2
+                _dm2.PAUSED["paused"] = False
+            except Exception:
+                pass
+            return {"ok": True, "paused": False, "simulated": True}
+        if action == "symbol":
+            sym = str(params.get("symbol") or params.get("sym") or "").strip().upper()
+            if not sym:
+                return {"error": "symbol_required", "simulated": True}
+            out = eng.change_symbol(sym)
+            if isinstance(out, dict):
+                out["simulated"] = True
+            return out
+        if action == "projection":
+            eng._project_arc_length(trigger=params.get("trigger") or "manual_refresh")
+            out = eng.get_projection()
+            if isinstance(out, dict):
+                out["simulated"] = True
+            return out
+        if action == "test_push":
+            _emit_toast("signal", {"type": "BUY", "price": str(eng.state.price), "m": 0, "n": 0, "h": 0, "regime": "test", "tick": eng.state.tick})
+            return {"ok": True, "detail": "test push queued (check Telegram) - SIMULATED", "simulated": True}
+        if action == "order":
+            side = str(params.get("side") or params.get("direction") or "BUY").strip().upper()
+            lot = _parse_decimal(params.get("lot", "0.01"), "0.01")
+            sl = _parse_decimal(params.get("sl", "0"), "0")
+            tp = _parse_decimal(params.get("tp", "0"), "0")
+            out = eng.place_order(side, lot, sl, tp)
+            if isinstance(out, dict):
+                out["simulated"] = True
+                out["note"] = "SIMULATED - instant fill at last price, no broker"
+            return out
+        if action == "close":
+            ticket_raw = params.get("ticket", params.get("id", params.get("close", "")))
+            if str(ticket_raw).strip().lower() in ("all", "ALL", "*"):
+                out = eng.close_order(all=True)
+            else:
+                try:
+                    ticket = int(str(ticket_raw).strip())
+                except Exception:
+                    return {"error": "ticket_required - use /close <ticket|all>", "simulated": True}
+                out = eng.close_order(ticket=ticket)
+            if isinstance(out, dict):
+                out["simulated"] = True
+            return out
+        if action == "orders":
+            return {"ok": True, "orders": eng.list_orders(), "simulated": True}
+        if action == "settings":
+            return {"ok": True, "settings": eng.get_settings(), "simulated": True}
+        if action in ("apply_settings", "apply-settings", "set_settings"):
+            raw = {k: v for k, v in params.items() if k not in ("action", "token", "source")}
+            # Map dashboard-friendly keys to engine keys
+            mapping = {"stoploss": "StopLoss", "stop_loss": "StopLoss", "takeprofit": "TakeProfit", "take_profit": "TakeProfit", "lot": "lot", "max": "max", "min": "min", "slip": "slip", "commission": "Commssion"}
+            norm: Dict[str, Any] = {}
+            for k, v in raw.items():
+                norm[mapping.get(str(k).lower(), k)] = v
+            # Engine expects StopLoss/TakeProfit/lot as strings/Decimals - pass through
+            out = eng.apply_settings(norm)
+            if isinstance(out, dict):
+                out["simulated"] = True
+            return out
+        return {"error": "unknown_action", "action": action, "simulated": True}
+    except Exception as e:
+        logger.exception(f"_execute_control {action} failed")
+        return {"error": str(e), "action": action, "simulated": True}
+
+def _bot_format_result(action: str, out: Dict[str, Any]) -> str:
+    if not isinstance(out, dict):
+        return f"SIMULATED: {out}"
+    if out.get("error"):
+        return f"SIMULATED - error: {out.get('error')} ({out.get('detail','')})"
+    if action == "status":
+        ss = out.get("signal_status") or {}
+        return (f"📊 *AE EA status - SIMULATED*\n*Symbol:* `{out.get('symbol')}`\n*Price:* `{out.get('price')}`\n"
+                f"*Regime:* {ss.get('regime','-')}\n*m/n:* {ss.get('m_count','-')}/{ss.get('n_count','-')} @ h={ss.get('h_bar','-')}\n"
+                f"*Signal:* `{ss.get('signal','-')}`\n*Paused:* {out.get('paused')}\n*Open orders:* {len(out.get('orders') or [])}")
+    if action == "orders":
+        orders = out.get("orders") or []
+        if not orders:
+            return "📋 *Open orders - SIMULATED*\nNo open simulated orders."
+        lines = ["📋 *Open orders - SIMULATED*"]
+        for o in orders:
+            lines.append(f"#{o.get('ticket')} {o.get('side')} lot={o.get('lot')} entry={o.get('entry')} sl={o.get('sl')} tp={o.get('tp')} pnl={o.get('pnl')}")
+        return "\n".join(lines)
+    if action == "settings":
+        return f"⚙️ *Settings - SIMULATED*\n```\n{json.dumps(out.get('settings') or {}, indent=2, default=str)}\n```"
+    if action == "order":
+        return f"📝 *Order placed - SIMULATED*\n*Ticket:* #{out.get('ticket')}\n*Side:* {out.get('side')}\n*Entry:* `{out.get('entry')}`\n*SL:* {out.get('sl')} *TP:* {out.get('tp')}\nNo broker - instant fill at last price."
+    if action == "close":
+        return f"✂️ *Close - SIMULATED*\nClosed: {out.get('closed')}"
+    if action == "projection":
+        meta = out.get("meta") or {}
+        path = out.get("path") or []
+        end = path[-1].get("price") if path else "-"
+        return f"🔮 *Projection - SIMULATED*\n*Kind:* {meta.get('kind','-')} *Horizon:* {meta.get('horizon','-')}\n*Price now:* `{out.get('current_price')}`\n*Path end:* `{end}`\n*Trigger:* {out.get('trigger')}"
+    if action == "help":
+        return out.get("help", "Send /help")
+    # Generic JSON fallback, truncated for Telegram
+    return "SIMULATED: " + json.dumps(out, default=str)[:1500]
+
+def _bot_handle_text(text: str, chat_id: Any, user_id: Any, engine: Any = None, source: str = "bot") -> Dict[str, Any]:
+    """Parse one inbound Telegram text: /commands or JSON relay. Returns _execute_control result."""
+    raw = (text or "").strip()
+    if not raw:
+        return {"error": "empty", "simulated": True}
+    _bot_log(source, raw)
+    # JSON relay: {"action":"symbol","symbol":"ETH-USD"} etc.
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get("action"):
+                action = str(data["action"])
+                params = {k: v for k, v in data.items() if k != "action"}
+                return _execute_control(action, params, source=source, engine=engine)
+        except Exception as e:
+            return {"error": f"bad_json: {e}", "simulated": True}
+    if not raw.startswith("/"):
+        # Plain text that is not a command: treat as help hint
+        return {"ok": True, "help": "Send /help for commands. JSON relay also accepted: {\"action\":\"symbol\",\"symbol\":\"ETH-USD\"}", "simulated": True}
+    parts = raw.split()
+    cmd = parts[0].split("@")[0].lower().lstrip("/")
+    args = parts[1:]
+    if cmd == "help":
+        return _execute_control("help", {}, source=source, engine=engine)
+    if cmd == "status":
+        return _execute_control("status", {}, source=source, engine=engine)
+    if cmd == "symbol":
+        return _execute_control("symbol", {"symbol": args[0] if args else ""}, source=source, engine=engine)
+    if cmd in ("pause", "resume", "projection", "orders", "settings", "test_push", "test-push"):
+        return _execute_control(cmd.replace("-", "_"), {}, source=source, engine=engine)
+    if cmd == "order":
+        # /order BUY|SELL [lot] [sl] [tp]
+        side = (args[0] if len(args) > 0 else "BUY").upper()
+        lot = args[1] if len(args) > 1 else "0.01"
+        sl = args[2] if len(args) > 2 else "0"
+        tp = args[3] if len(args) > 3 else "0"
+        return _execute_control("order", {"side": side, "lot": lot, "sl": sl, "tp": tp}, source=source, engine=engine)
+    if cmd == "close":
+        ticket = args[0] if args else ""
+        return _execute_control("close", {"ticket": ticket}, source=source, engine=engine)
+    return {"error": f"unknown_command: /{cmd} - send /help", "simulated": True}
+
+def _bot_handle_update(update: Dict[str, Any], engine: Any = None) -> None:
+    """One getUpdates update: message / callback_query / web_app_data. Bound-chat gated."""
+    try:
+        msg = update.get("message") or update.get("edited_message") or {}
+        cb = update.get("callback_query") or {}
+        # Callback query: data is like "pause" or "order:BUY:0.01:0:0" or "close:all"
+        if cb:
+            chat_id = ((cb.get("message") or {}).get("chat") or {}).get("id")
+            if not _bot_is_bound_chat(chat_id):
+                _bot_log("bot_callback_ignored", f"unbound chat {chat_id}")
+                return
+            data = str(cb.get("data") or "").strip()
+            _bot_log("bot_callback", data)
+            if ":" in data:
+                segs = data.split(":")
+                if segs[0] == "order":
+                    out = _execute_control("order", {"side": segs[1] if len(segs) > 1 else "BUY", "lot": segs[2] if len(segs) > 2 else "0.01", "sl": segs[3] if len(segs) > 3 else "0", "tp": segs[4] if len(segs) > 4 else "0"}, source="bot_callback", engine=engine)
+                    _send_via_bot_api(_bot_format_result("order", out))
+                    return
+                if segs[0] == "close":
+                    out = _execute_control("close", {"ticket": segs[1] if len(segs) > 1 else "all"}, source="bot_callback", engine=engine)
+                    _send_via_bot_api(_bot_format_result("close", out))
+                    return
+            out = _execute_control(data, {}, source="bot_callback", engine=engine)
+            _send_via_bot_api(_bot_format_result(data, out))
+            return
+        if not msg:
+            return
+        chat_id = (msg.get("chat") or {}).get("id")
+        if not _bot_is_bound_chat(chat_id):
+            _bot_log("bot_ignored", f"unbound chat {chat_id} text={str(msg.get('text',''))[:80]}")
+            return
+        # WebApp data: message.web_app_data.data is JSON string from Telegram.WebApp.sendData()
+        wad = msg.get("web_app_data") or {}
+        if wad:
+            payload = str(wad.get("data") or "")
+            _bot_log("bot_webapp", payload)
+            out = _bot_handle_text(payload, chat_id, (msg.get("from") or {}).get("id"), engine=engine, source="bot_webapp")
+            # If web_app_data was a plain command JSON, out already ran; reply with formatted result
+            action = "status"
+            try:
+                parsed = json.loads(payload) if payload.strip().startswith("{") else {}
+                action = str(parsed.get("action", "status"))
+            except Exception:
+                action = "status"
+            _send_via_bot_api(_bot_format_result(action, out))
+            return
+        text = msg.get("text") or msg.get("caption") or ""
+        if not text:
+            return
+        out = _bot_handle_text(str(text), chat_id, (msg.get("from") or {}).get("id"), engine=engine, source="bot")
+        cmd = text.strip().split()[0].split("@")[0].lower().lstrip("/") if text.strip().startswith("/") else "status"
+        if text.strip().startswith("{"):
+            try:
+                cmd = str(json.loads(text).get("action", "status"))
+            except Exception:
+                cmd = "status"
+        _send_via_bot_api(_bot_format_result(cmd, out))
+    except Exception:
+        logger.exception("bot update handling failed")
+
+def _bot_poll_once(engine: Any = None) -> None:
+    global _BOT_OFFSET
+    token = _ACTIVE_TOKEN or TELEGRAM_BOT_TOKEN_ENV or os.getenv("TELEGRAM_BOT_TOKEN", "")
+    if not token:
+        return
+    url = f"https://api.telegram.org/bot{token}/getUpdates?timeout=5&offset={_BOT_OFFSET}&allowed_updates=%5B%22message%22%2C%22edited_message%22%2C%22callback_query%22%5D"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=15) as r:
+            body = json.loads(r.read().decode())
+    except Exception as e:
+        logger.warning(f"Bot getUpdates failed: {e}")
+        return
+    if not body.get("ok"):
+        return
+    for upd in body.get("result") or []:
+        try:
+            uid = int(upd.get("update_id", 0))
+            _BOT_OFFSET = max(_BOT_OFFSET, uid + 1)
+            _bot_handle_update(upd, engine=engine)
+        except Exception:
+            logger.exception("bot update loop failed")
+
+def _bot_poll_loop(engine: Any = None) -> None:
+    global _BOT_POLL_RUNNING
+    _BOT_POLL_RUNNING = True
+    logger.info("Bot relay polling started (getUpdates, bound chat only)")
+    while _BOT_POLL_RUNNING:
+        try:
+            _bot_poll_once(engine)
+        except Exception:
+            logger.exception("bot poll loop error")
+        time.sleep(2)
+
+def _ensure_bot_polling(engine: Any = None) -> None:
+    global _BOT_POLL_THREAD
+    if _BOT_POLL_THREAD is not None and _BOT_POLL_THREAD.is_alive():
+        return
+    _BOT_POLL_THREAD = threading.Thread(target=_bot_poll_loop, args=(engine,), name="aei-bot-relay", daemon=True)
+    _BOT_POLL_THREAD.start()
+
 # ============================================================================
 # DASHBOARD WIRING + HEADLESS LOOP (single-repo spec)
 # ============================================================================
@@ -5752,7 +5889,6 @@ def main():
     _ACTIVE_CHAT = chat
 
     engine = AEEA_Engine()
-    _set_bot_engine(engine)
 
     # FIX (audit P1): dashboard link FIRST, before OnInit logs, and then
     # re-printed as the LAST line after every iteration, so the terminal
@@ -5780,11 +5916,11 @@ def main():
 
     engine.OnInit()
     _ensure_push_worker()
-    _ensure_bot_relay()
+    _ensure_bot_polling(engine)
 
     _send_via_bot_api(
-        f"\U0001f7e2 *AE EA started*\n*Symbol:* `{SYMBOL}`\n*Interval:* {UPDATE_INTERVAL}s\n"
-        "Bot relay ON: send /help to the bot to control it. Execution is SIMULATED (no broker)."
+        f"\U0001f7e2 *AE EA push-only started*\n*Symbol:* `{SYMBOL}`\n*Interval:* {UPDATE_INTERVAL}s\n"
+        "Commands ARE read via getUpdates polling. This process sends and receives via the bot relay. Execution is SIMULATED."
     )
     iteration = 0
     try:
@@ -5793,7 +5929,7 @@ def main():
             # Dashboard pause: main loop honours dashboard.PAUSED.
             try:
                 import dashboard as _dm
-                paused = bool(getattr(_dm, "PAUSED", {}).get("paused", False)) or bool(_PAUSED_FALLBACK.get("paused", False))
+                paused = bool(getattr(_dm, "PAUSED", {}).get("paused", False))
             except Exception:
                 paused = False
             if paused:
@@ -5823,7 +5959,7 @@ def main():
 
 
         logger.info("Stopping (Ctrl+C).")
-        _send_via_bot_api("\U0001f534 *AE EA stopped*")
+        _send_via_bot_api("\U0001f534 *AE EA stopped*\nExecution was SIMULATED - no broker.")
 
 if __name__ == "__main__":
     main()

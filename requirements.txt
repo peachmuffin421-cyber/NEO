@@ -1,3 +1,0 @@
-# AE EA - stdlib only. No third-party dependencies.
-# main.py uses only the Python standard library (urllib, logging, threading,
-# decimal, fractions, dataclasses, getpass). Nothing to install.

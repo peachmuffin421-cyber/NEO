@@ -148,11 +148,18 @@ if [ -f .env ]; then
   set +a
 fi
 # Restore shell-exported values (they take precedence over .env).
-for _v in "${_shell_vars[@]:-}"; do
-  _tmp="_SHELL_SAVED_$_v"
-  printf -v "$_v" '%s' "${!_tmp}"
-  unset "$_tmp"
-done
+# FIX: "${_shell_vars[@]:-}" expands to ONE empty string when the array is
+# empty (the normal fresh-shell case: no vars exported), so the loop ran
+# once with _v="" -> _tmp="_SHELL_SAVED_" -> ${!_tmp} under `set -u`
+# failed with `!_tmp: unbound variable` at line 153. Guard on length
+# instead, and use ${!_tmp:-} so a missing saved var can never trip -u.
+if [ "${#_shell_vars[@]}" -gt 0 ]; then
+  for _v in "${_shell_vars[@]}"; do
+    _tmp="_SHELL_SAVED_$_v"
+    printf -v "$_v" '%s' "${!_tmp:-}"
+    unset "$_tmp"
+  done
+fi
 unset _shell_vars _tmp _v
 
 # --- 2. Defaults for every non-token var (only when still empty) ---

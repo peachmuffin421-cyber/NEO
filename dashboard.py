@@ -24,6 +24,38 @@ PAUSED = {"paused": False}
 SYMBOL_MAP = {}
 SYMBOL = "BTC-USD"
 MANUAL_FVG = []
+# Bollinger family: 58 periods, 3..60 inclusive, multiplier 2.0.
+# Upper bands are green, lower bands are white. No mid band is drawn:
+# the family is defined by its upper/lower envelope pair per period.
+BOLLINGER_PERIODS = list(range(3, 61))
+BOLLINGER_MULT = 2.0
+BOLLINGER_UPPER_COLOR = "#00ff88"
+BOLLINGER_LOWER_COLOR = "#ffffff"
+
+def _bollinger_family(closes):
+    """Return {period: [{upper, lower} | None, ...]} for periods 3..60.
+
+    Population standard deviation, multiplier 2.0, same formula the
+    dashboard's single-period bollinger() used. ``None`` where fewer
+    than ``period`` closes are available. Pure function, no engine
+    dependency, so it is unit-testable standalone.
+    """
+    out = {}
+    n = len(closes or [])
+    for period in BOLLINGER_PERIODS:
+        series = []
+        for i in range(n):
+            if i < period - 1:
+                series.append(None)
+                continue
+            w = list(closes[i - period + 1:i + 1])
+            m = sum(w) / period
+            var = sum((x - m) ** 2 for x in w) / period
+            sd = var ** 0.5
+            series.append({"upper": m + BOLLINGER_MULT * sd,
+                           "lower": m - BOLLINGER_MULT * sd})
+        out[period] = series
+    return out
 
 def _dec_to_float(v):
     try:
@@ -172,7 +204,7 @@ def _state():
             recent.append({"kind": t.get("kind", ""), "tick": t.get("tick", ""), "price": str(t.get("price", "")), "event": t.get("event", ""), "reason": t.get("reason", ""), "sub": t.get("sub", ""), "type": t.get("type", ""), "action": t.get("action", "")})
         except Exception:
             pass
-    return {"symbol": globals().get("SYMBOL", "?"), "price": str(getattr(st, "price", "")), "regime": str(regime), "tick": int(getattr(st, "tick", 0)), "m": int(getattr(sig, "m_count", 0)) if isinstance(sig, dict) else 0, "n": int(getattr(sig, "n_count", 0)) if isinstance(sig, dict) else 0, "m_count": int(sig.get("m_count", 0)) if isinstance(sig, dict) else 0, "n_count": int(sig.get("n_count", 0)) if isinstance(sig, dict) else 0, "h": int(sig.get("h_bar", 0)) if isinstance(sig, dict) else 0, "signal": str(getattr(st, "signal", "")), "signal_level": str(getattr(st, "signal", "")), "signal_status": sig, "provider": str(getattr(st, "last_provider", "")), "bars": int(getattr(st, "bar_close_count", 0)), "signals": len(getattr(st, "signal_history", [])), "history": hist, "ohlcv": ohlcv, "projection": proj, "orders": orders, "settings": settings, "fvg": _fvg_list(), "fvgs": _fvg_list(), "regime_map": regime_map, "indicators": indicators, "recent": recent, "bot_log": _bot_log_list(), "bot_relay": "getUpdates-polling", "simulated": True, "updated": datetime.now().isoformat(timespec="seconds"), "controls": CONTROLS_ENABLED, "paused": PAUSED["paused"], "symbols": sorted(list(SYMBOL_MAP.keys()))[:200] if SYMBOL_MAP else ["BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD", "ADA-USD", "DOGE-USD", "LTC-USD", "LINK-USD", "AAPL", "GC=F"]}
+    return {"symbol": globals().get("SYMBOL", "?"), "price": str(getattr(st, "price", "")), "regime": str(regime), "tick": int(getattr(st, "tick", 0)), "m": int(getattr(sig, "m_count", 0)) if isinstance(sig, dict) else 0, "n": int(getattr(sig, "n_count", 0)) if isinstance(sig, dict) else 0, "m_count": int(sig.get("m_count", 0)) if isinstance(sig, dict) else 0, "n_count": int(sig.get("n_count", 0)) if isinstance(sig, dict) else 0, "h": int(sig.get("h_bar", 0)) if isinstance(sig, dict) else 0, "signal": str(getattr(st, "signal", "")), "signal_level": str(getattr(st, "signal", "")), "signal_status": sig, "provider": str(getattr(st, "last_provider", "")), "bars": int(getattr(st, "bar_close_count", 0)), "signals": len(getattr(st, "signal_history", [])), "history": hist, "ohlcv": ohlcv, "projection": proj, "orders": orders, "settings": settings, "fvg": _fvg_list(), "fvgs": _fvg_list(), "regime_map": regime_map, "indicators": indicators, "recent": recent, "bot_log": _bot_log_list(), "bot_relay": "getUpdates-polling", "bollinger_periods": list(BOLLINGER_PERIODS), "bollinger_count": len(BOLLINGER_PERIODS), "bollinger_mult": BOLLINGER_MULT, "bollinger_upper_color": BOLLINGER_UPPER_COLOR, "bollinger_lower_color": BOLLINGER_LOWER_COLOR, "simulated": True, "updated": datetime.now().isoformat(timespec="seconds"), "controls": CONTROLS_ENABLED, "paused": PAUSED["paused"], "symbols": sorted(list(SYMBOL_MAP.keys()))[:200] if SYMBOL_MAP else ["BTC-USD", "ETH-USD", "SOL-USD", "XRP-USD", "ADA-USD", "DOGE-USD", "LTC-USD", "LINK-USD", "AAPL", "GC=F"]}
 
 def _do_control(action, params):
     action = str(action or "").strip()
@@ -268,7 +300,7 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}td,th{bo
 <button id=btnViewRegime onclick="setView('regime')">REGIME</button>
 <button onclick="openIndicator()">+ IND</button>
 <button onclick="toggleFvgPanel()">&#8497;_VG list</button>
-<button id=btnBB onclick="toggleBB()">BB</button>
+<button id=btnBB onclick="toggleBB()" title="Bollinger family: 58 periods, 3-60. Upper = green, lower = white.">BB</button>
 <button id=btnVol onclick="toggleVol()">VOL</button>
 <button id=btnArc onclick="toggleArc()">ARC</button>
 <button onclick="ctl('projection')">Refresh projection</button>
@@ -280,7 +312,7 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}td,th{bo
 <div id=viewChart>
 <div style="display:flex;justify-content:space-between"><b id=chartHeader>Chart</b><span id=crosshairReadout class=small>Hover chart for OHLC + crosshair</span></div>
 <canvas id=chartCanvas width=900 height=320></canvas>
-<div class=small>Blue = bullish candle &middot; Red = bearish candle &middot; Dashed purple = arc-length projection &middot; Blue horizontal = FVG top &middot; Red horizontal = FVG bott &middot; Gold = Bollinger</div>
+<div class=small>Blue = bullish candle &middot; Red = bearish candle &middot; Dashed purple = arc-length projection &middot; Blue horizontal = FVG top &middot; Red horizontal = FVG bott &middot; Green = Bollinger upper (58 periods, 3-60) &middot; White = Bollinger lower (58 periods, 3-60)</div>
 <div id=subPanelStack></div>
 </div>
 <div id=viewGrid style="display:none"><h3>OHLCV grid</h3><table><thead><tr><th>Time</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Volume</th></tr></thead><tbody id=gridBody></tbody></table></div>
@@ -396,10 +428,12 @@ function aggregate(bars,mins){
   bars.forEach((b,i)=>{if(i%mins===0){if(cur) out.push(cur); cur={open:b.open,high:b.high,low:b.low,close:b.close,volume:b.volume,timestamp:b.timestamp}} else if(cur){cur.high=Math.max(cur.high,b.high); cur.low=Math.min(cur.low,b.low); cur.close=b.close; cur.volume+=b.volume}});
   if(cur) out.push(cur); return out;
 }
-function bollinger(closes,period){
+const BB_PERIODS=Array.from({length:58},(_,i)=>i+3); const BB_MULT=2; const BB_UPPER='#00ff88'; const BB_LOWER='#ffffff';
+ function bollinger(closes,period){
   period=period||20; const out=[]; for(let i=0;i<closes.length;i++){if(i<period-1){out.push(null); continue} const w=closes.slice(i-period+1,i+1); const m=w.reduce((a,b)=>a+b,0)/period; const sd=Math.sqrt(w.reduce((a,b)=>a+(b-m)*(b-m),0)/period); out.push({mid:m,upper:m+2*sd,lower:m-2*sd})} return out;
 }
-function render(){
+function bollingerFamily(closes){const fam={}; BB_PERIODS.forEach(p=>{fam[p]=bollinger(closes,p).map(v=>v?{upper:v.upper,lower:v.lower}:null)}); return fam;}
+ function render(){
   if(!S) return;
   document.getElementById('symLabel').textContent=S.symbol||'?';
   const cards=[['Symbol',S.symbol],['Price',S.price],['Regime',S.regime],['Tick',S.tick],['m / n', (S.m_count??S.m)+' / '+(S.n_count??S.n)+' @ h='+(S.h||'-')],['Signal',S.signal],['Provider',S.provider],['Bars',S.bars],['Signals',S.signals],['Open simulated orders',(S.orders||[]).length],['Paused',S.paused?'YES':'no']];
@@ -425,7 +459,7 @@ function render(){
 function drawChart(){
   const cv=document.getElementById('chartCanvas'); const ctx=cv.getContext('2d'); ctx.clearRect(0,0,cv.width,cv.height);
   let bars=aggregate(S.ohlcv||[],TF); if(!bars.length){ctx.fillStyle='#aaccff'; ctx.fillText('Waiting for OHLCV...',20,40); return}
-  let prices=[]; bars.forEach(b=>{prices.push(b.high,b.low)}); (S.fvg||[]).forEach(f=>prices.push(parseFloat(f.price))); if(showArc && S.projection && S.projection.path) S.projection.path.forEach(p=>prices.push(parseFloat(p.price)));
+  let prices=[]; bars.forEach(b=>{prices.push(b.high,b.low)}); (S.fvg||[]).forEach(f=>prices.push(parseFloat(f.price))); if(showArc && S.projection && S.projection.path) S.projection.path.forEach(p=>prices.push(parseFloat(p.price))); if(showBB){const _fam=bollingerFamily(bars.map(b=>b.close)); BB_PERIODS.forEach(p=>{_fam[p].forEach(v=>{if(v){prices.push(v.upper,v.lower)}})})}
   let mn=Math.min.apply(null,prices), mx=Math.max.apply(null,prices); if(mx===mn){mx=mn+1} const pad=(mx-mn)*0.08; mn-=pad; mx+=pad;
   const W=cv.width, H=cv.height, volH=showVol?50:0, plotH=H-volH-10;
   function y(p){return 10+(mx-p)/(mx-mn)*plotH}
@@ -435,7 +469,7 @@ function drawChart(){
   // volume
   if(showVol){let mv=Math.max.apply(null,bars.map(b=>b.volume||0))||1; bars.forEach((b,i)=>{ctx.fillStyle=b.close>=b.open?'#0000ff':'#ff0000'; const h=(b.volume||0)/mv*volH; ctx.fillRect(x(i)-W/bars.length*0.4,H-volH,h,W/bars.length*0.8)})}
   // Bollinger
-  if(showBB){const bb=bollinger(bars.map(b=>b.close),20); ctx.strokeStyle='#ffaa44'; ctx.setLineDash([]); ['upper','mid','lower'].forEach(k=>{ctx.beginPath(); bb.forEach((v,i)=>{if(!v) return; const yy=y(v[k]); if(i===0) ctx.moveTo(x(i),yy); else ctx.lineTo(x(i),yy)}); ctx.stroke()})}
+  if(showBB){const fam=bollingerFamily(bars.map(b=>b.close)); ctx.setLineDash([]); ctx.lineWidth=1; BB_PERIODS.forEach(p=>{const s=fam[p]; ctx.strokeStyle=BB_UPPER; ctx.globalAlpha=0.35; ctx.beginPath(); let started=false; s.forEach((v,i)=>{if(!v) return; const yy=y(v.upper); if(!started){ctx.moveTo(x(i),yy); started=true} else ctx.lineTo(x(i),yy)}); ctx.stroke(); ctx.strokeStyle=BB_LOWER; ctx.beginPath(); started=false; s.forEach((v,i)=>{if(!v) return; const yy=y(v.lower); if(!started){ctx.moveTo(x(i),yy); started=true} else ctx.lineTo(x(i),yy)}); ctx.stroke()}); ctx.globalAlpha=1}
   // candles / line
   bars.forEach((b,i)=>{const cx=x(i), bw=Math.max(2,W/bars.length*0.7);
     if(chartType==='LINE'){ctx.strokeStyle='#44ddff'; ctx.beginPath(); if(i>0) ctx.moveTo(x(i-1),y(bars[i-1].close)); else ctx.moveTo(cx,y(b.close)); ctx.lineTo(cx,y(b.close)); ctx.stroke(); return}
@@ -504,6 +538,11 @@ class _H(BaseHTTPRequestHandler):
                 st = _state(); self._send_json(200, {"signals": (st.get("signal_status") or {}), "recent": st.get("recent"), "simulated": True}); return
             if path == "/ohlcv":
                 self._send_json(200, {"ohlcv": _ohlcv_list(200), "simulated": True}); return
+            if path == "/bollinger":
+                closes = [r["close"] for r in _ohlcv_list(200)]
+                self._send_json(200, {"periods": list(BOLLINGER_PERIODS), "mult": BOLLINGER_MULT,
+                                      "upper_color": BOLLINGER_UPPER_COLOR, "lower_color": BOLLINGER_LOWER_COLOR,
+                                      "closes": closes, "family": _bollinger_family(closes), "simulated": True}); return
             if path == "/fvg":
                 self._send_json(200, {"fvg": _fvg_list(), "simulated": True}); return
             if path == "/indicators":

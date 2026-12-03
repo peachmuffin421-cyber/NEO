@@ -1,3 +1,37 @@
+# AE EA — save this file as .gitignore in the repo root.
+# The credential rule lives here: .env is never committed.
+
+# --- Credentials / runtime state — NEVER commit ---
+# .env holds TELEGRAM_CHAT_ID, DASHBOARD_TOKEN, SYMBOL, and all other
+# non-token vars. run.sh writes it with mode 600. It must stay local.
 .env
+.env.tmp
+.env.local
+.env.*.local
+# env.txt is the committed template (empty secrets, defaults only).
+# It is intentionally NOT ignored. Do not add env.txt here.
+
+# --- Python ---
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Logs / local runtime ---
+*.log
+*.tmp
+
+# --- OS / editor ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*~

@@ -1074,6 +1074,7 @@ _PUSH_DEDUP_LOCK = threading.Lock()
 _PUSH_DEDUP: Dict[str, float] = {}
 
 _ENGINE_LOCK = threading.RLock()
+_REPLAYING_HISTORY = False  # module-level replay guard: suppresses toasts/pushes during history replay
 
 _PUSH_QUEUE: "queue.Queue[Optional[Tuple[str, Dict[str, Any]]]]" = queue.Queue(maxsize=512)
 
@@ -1440,24 +1441,40 @@ def _format_push_message(kind: str, payload: Dict[str, Any]) -> Optional[str]:
 
 def _send_via_bot_api(text: str) -> bool:
     """Telegram send. One POST to Bot API sendMessage. Inbound is separate: getUpdates polling."""
+    if _REPLAYING_HISTORY:
+        return False
     token = _ACTIVE_TOKEN or TELEGRAM_BOT_TOKEN_ENV
     chat = _ACTIVE_CHAT or TELEGRAM_CHAT_ID_ENV
     if not token or not chat:
         logger.warning("📲 Push skipped: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID not set")
         return False
-    for payload in ({"chat_id": chat, "text": text, "parse_mode": "Markdown", "disable_web_page_preview": True},
-                    {"chat_id": chat, "text": text, "disable_web_page_preview": True}):
-        try:
-            req = urllib.request.Request("https://api.telegram.org/bot" + token + "/sendMessage",
-                data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=15) as r:
-                body = json.loads(r.read().decode())
-                if body.get("ok"): return True
-                logger.warning(f"📲 Telegram API error: {body}")
-                if "parse" not in str(body).lower() and "can't parse" not in str(body).lower(): return False
-        except Exception as e:
-            logger.warning(f"📲 Telegram send failed: {e}")
-            if "parse" not in str(e).lower(): return False
+    # Retry the whole send on transient network/timeout failures. The old
+    # code returned False on the first non-parse exception, so one
+    # transient timeout made /help and /symbol look unresponsive.
+    for attempt in range(3):
+        for payload in ({"chat_id": chat, "text": text, "parse_mode": "Markdown", "disable_web_page_preview": True},
+                        {"chat_id": chat, "text": text, "disable_web_page_preview": True}):
+            try:
+                req = urllib.request.Request("https://api.telegram.org/bot" + token + "/sendMessage",
+                    data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    body = json.loads(r.read().decode())
+                    if body.get("ok"): return True
+                    logger.warning(f"📲 Telegram API error: {body}")
+                    if "parse" not in str(body).lower() and "can't parse" not in str(body).lower(): return False
+            except Exception as e:
+                logger.warning(f"📲 Telegram send failed (attempt {attempt+1}): {e}")
+                # Parse errors fall through to the plain-text payload.
+                # Any other exception retries the whole send below.
+                if "parse" in str(e).lower():
+                    continue
+                break
+        if attempt < 2:
+            try:
+                import time as _time
+                _time.sleep(0.5 * (attempt + 1))
+            except Exception:
+                pass
     return False
 
 def _telegram_push(kind: str, payload) -> None:
@@ -1499,6 +1516,8 @@ def _ensure_push_worker() -> None:
 
 def _emit_toast(kind: str, payload: Dict[str, Any]) -> int:
     global _TOAST_SEQ, _TOAST_FIRST_AVAILABLE_SEQ, _TOAST_BUFFER
+    if _REPLAYING_HISTORY:
+        return 0
     with _TOAST_LOCK:
         maxlen = _TOAST_BUFFER.maxlen
         if maxlen is None or maxlen <= 0:
@@ -1949,6 +1968,8 @@ class AEEA_Engine:
         self._last_telegram_toast_seq: int = 0
         self._last_dispatch_event: str = ""
         self._last_comment_line: str = ""
+        self._replaying_history: bool = False
+        self._replay_saw_gf: bool = False
 
     def _com_price(self) -> Decimal:
         # D-11: the FF computes `com = Commssion * Point` once at OnInit
@@ -4110,6 +4131,8 @@ class AEEA_Engine:
         self._emit_execution_toast("B", price, "CLOSE", -1, "B_close" if closed_any else "B_no_position")
 
     def _open_order(self, side: str, price: Decimal, sl: Decimal, tp: Decimal, lot: Decimal) -> int:
+        if getattr(self, "_replaying_history", False):
+            return -1
         ticket = self._next_ticket
         self._next_ticket += 1
         order = Order(ticket=ticket, side=side, entry=price, sl=sl, tp=tp, lot=lot)
@@ -4117,6 +4140,8 @@ class AEEA_Engine:
         return ticket
 
     def _close_order(self, ticket: int, price: Decimal) -> bool:
+        if getattr(self, "_replaying_history", False):
+            return False
         for o in self.orders:
             if o.ticket == ticket and o.closed_at is None:
                 o.closed_at = datetime.now()
@@ -4218,6 +4243,8 @@ class AEEA_Engine:
             self._bTP = ask + tp_price
 
     def _execute_trailing_stop(self) -> None:
+        if getattr(self, "_replaying_history", False):
+            return
         st = self.state
         has_long = st.has_open_long
         has_short = st.has_open_short
@@ -4431,25 +4458,125 @@ class AEEA_Engine:
             self._populate_indicator_matrix_locked()
 
     def _populate_indicator_matrix_locked(self) -> None:
+        # Legacy entry point. It now means full determination via replay,
+        # not just a matrix recompute, so prime/dime/mem, Regime, k/l,
+        # HH/LL and the signal state are determined from history.
+        # Callers that need only the live tick path should not call this;
+        # _on_point / _on_bar already maintain the matrix per tick.
+        self._redetermine_from_history_locked(trigger="populate")
+
+    def _replay_history_locked(self, trigger: str = "history_seed") -> Dict[str, Any]:
+        """Replay every bar in ``ohlcv_history`` through the real tick path.
+
+        Each bar is fed to ``_on_tick_locked`` with ``ohlcv_history`` set to
+        the prefix ending at that bar, so ``_normalize(j)`` sees the last
+        ``j + 1`` bars ending at that bar, ``_on_point`` / ``_on_bar`` /
+        ``_on_call`` / ``_on_stand`` / ``_on_goe`` / ``_on_toe`` run, and
+        ``prime`` / ``dime`` / ``mem`` / ``tag`` / ``Regime`` / ``k`` / ``l``
+        / ``HH`` / ``LL`` / ``signal`` / ``D`` / ``E`` are determined from
+        history instead of staying at their reset values.
+
+        Live-only side effects are suppressed and restored: no orders,
+        no toasts, no pushes, no Telegram sends, no trailing-stop closes,
+        no per-execution projection, and no inflation of tick, signal
+        history, or live counters. Live orders and live price history are
+        preserved.
+        """
+        global _REPLAYING_HISTORY
         st = self.state
-        if len(self.ohlcv_history) < MIN_HISTORY_WINDOW:
-            return
-        _X = X_PERIOD
-        _y = st.y
-        size = _X - _y
-        if size <= 0:
-            return
-        end = len(self.ohlcv_history)
-        for j in range(_y + 1, _X):
-            idx = j - (_y + 1)
-            if idx < 0 or idx >= size:
-                continue
-            col_i = j - (_y + 1)
-            if col_i < 0 or col_i >= len(st.iA[0]):
-                continue
-            self._normalize(j)
-            self._unify(j)
-            self._indicator_populate_count += 13
+        history = list(self.ohlcv_history)
+        if not history:
+            return {"ok": False, "error": "no_history", "bars": 0, "simulated": True}
+        saved_tick = st.tick
+        saved_signal_history = list(st.signal_history)
+        saved_last_signal_at = st.last_signal_at
+        saved_orders = list(self.orders)
+        saved_next_ticket = self._next_ticket
+        saved_l_order = st.lOrder_id
+        saved_k_order = st.kOrder_id
+        saved_has_long = st.has_open_long
+        saved_has_short = st.has_open_short
+        saved_buy = st.Buy
+        saved_sell = st.Sell
+        saved_trailing = (st.trailing_stop_active, st.trailing_stop_price,
+                          st.trailing_take_profit, st.trailing_stop_entry,
+                          st.trailing_stop_side)
+        saved_price_history = list(self.price_history)
+        saved_imbalance = self._imbalance_fire_count
+        saved_last_signal_time = self._last_signal_time
+        saved_last_kronecker = self._last_kronecker_bar
+        saved_execution_fired = st.execution_fired
+        saved_dispatch = self._last_dispatch_event
+        # Pure determination: reset prime/dime/mem/tag so a re-determine
+        # cannot inherit stale live values when replay never sets them.
+        self._OnReInit_locked()
+        st.prime = -1
+        st.dime = -1
+        st.mem = -1
+        st.tag = -1
+        self.ohlcv_history = list(history)
+        self._replaying_history = True
+        _REPLAYING_HISTORY = True
+        self._replay_saw_gf = False
+        bars_replayed = 0
+        try:
+            self.price_history = []
+            for idx, bar in enumerate(history):
+                self.ohlcv_history = list(history[:idx + 1])
+                close = bar.get("close") or Decimal('0.0')
+                if not isinstance(close, Decimal) or close <= Decimal('0.0'):
+                    continue
+                vol = bar.get("volume")
+                if vol is not None and isinstance(vol, Decimal) and vol > Decimal('0.0'):
+                    st.last_volume = vol
+                if bar.get("provider"):
+                    st.last_provider = str(bar.get("provider"))
+                pd = PriceData(
+                    bid=close, ask=close, close=close,
+                    open=bar.get("open") or close,
+                    high=bar.get("high") or close,
+                    low=bar.get("low") or close,
+                    volume=vol if isinstance(vol, Decimal) else Decimal('0.0'),
+                    timestamp=bar.get("timestamp") or datetime.now(),
+                    provider=str(bar.get("provider") or ""),
+                )
+                self.price_history.append(pd)
+                if len(self.price_history) > 1000:
+                    self.price_history = self.price_history[-1000:]
+                try:
+                    self._on_tick_locked(pd)
+                except Exception:
+                    logger.exception("history replay tick failed")
+                bars_replayed += 1
+            self.ohlcv_history = list(history)
+        finally:
+            self._replaying_history = False
+            _REPLAYING_HISTORY = False
+            st.tick = saved_tick
+            st.signal_history = saved_signal_history
+            st.last_signal_at = saved_last_signal_at
+            self.orders = saved_orders
+            self._next_ticket = saved_next_ticket
+            st.lOrder_id = saved_l_order
+            st.kOrder_id = saved_k_order
+            st.has_open_long = saved_has_long
+            st.has_open_short = saved_has_short
+            st.Buy = saved_buy
+            st.Sell = saved_sell
+            (st.trailing_stop_active, st.trailing_stop_price,
+             st.trailing_take_profit, st.trailing_stop_entry,
+             st.trailing_stop_side) = saved_trailing
+            self.price_history = saved_price_history
+            self._imbalance_fire_count = saved_imbalance
+            self._last_signal_time = saved_last_signal_time
+            self._last_kronecker_bar = saved_last_kronecker
+            st.execution_fired = saved_execution_fired
+            self._last_dispatch_event = saved_dispatch
+        last = history[-1]
+        st.t = last.get("timestamp")
+        self._last_price_update = last.get("timestamp")
+        return {"ok": True, "bars": len(history), "bars_replayed": bars_replayed,
+                "replay_saw_gf": bool(self._replay_saw_gf), "simulated": True}
 
     def _redetermine_from_history_locked(self, trigger: str = "history_seed") -> Dict[str, Any]:
         """(Re-)determine array + state values from the bars already in
@@ -4458,21 +4585,15 @@ class AEEA_Engine:
         This is the shared tail of every history path: startup seed,
         ``/symbol`` change, ``/reset``, ``/start_feed``. It is deliberately
         separate from the fetch so ``/reset`` can re-determine from the
-        preserved bars instead of re-downloading them (the original
-        ``/reset`` preserved history).
+        preserved bars instead of re-downloading them.
 
-        Steps, in original order:
-        1. Provisional price from the last bar (so ``_force_initialization``
-           can run before the first live tick).
-        2. ``_populate_indicator_matrix_locked`` - all 13 indicator arrays
-           (``iA``/``cA``/``kA``/``lA``), ``iATR``/``iStdDev``,
-           ``iIHKk``/``iIHKt``, Bollinger supply/demand.
-        3. ``_force_initialization`` - ``k``/``l``/``HH``/``LL``/
-           ``Premium``/``Discount``/``Regime``, ``FG=True`` (no-op if the
-           engine is already initialised, so a re-seed never wipes live
-           state).
-        4. ``_project_arc_length`` - arc projection from the determined
-           state.
+        Steps:
+        1. Replay every bar through the real tick path
+           (``_replay_history_locked``) - this determines the indicator
+           matrix AND the state machine: Regime, k/l, HH/LL,
+           Premium/Discount, prime/dime/mem, signal, D/E, m/n.
+        2. ``_project_arc_length`` - arc projection from the determined
+           state, computed once at the end (not per replayed bar).
         """
         st = self.state
         if not self.ohlcv_history:
@@ -4481,12 +4602,7 @@ class AEEA_Engine:
         last_close = last.get("close") or Decimal('0.0')
         if st.price <= Decimal('0.0') and last_close > Decimal('0.0'):
             st.price = last_close
-        if last_close > Decimal('0.0'):
-            st.Price = last_close
-            st.iPrice = last_close
-            st.open = last.get("open") or last_close
-            st.iH = last.get("high") or last_close
-            st.iL = last.get("low") or last_close
+        out = self._replay_history_locked(trigger=trigger)
         if last.get("provider"):
             st.last_provider = str(last.get("provider"))
         if last.get("volume") is not None:
@@ -4496,16 +4612,19 @@ class AEEA_Engine:
         # appending a duplicate bar for the same minute.
         st.t = last.get("timestamp")
         self._last_price_update = last.get("timestamp")
-        self._populate_indicator_matrix_locked()
-        self._force_initialization()
         self._project_arc_length(trigger=trigger)
         return {
             "ok": True,
             "bars": len(self.ohlcv_history),
+            "bars_replayed": out.get("bars_replayed", 0),
+            "replay_saw_gf": out.get("replay_saw_gf", False),
             "symbol": SYMBOL,
             "provider": str(st.last_provider or ""),
             "engine_initialized": bool(st.FG),
             "indicator_populate_count": int(self._indicator_populate_count),
+            "prime": int(st.prime),
+            "dime": int(st.dime),
+            "mem": int(st.mem),
             "simulated": True,
         }
 
@@ -4820,8 +4939,14 @@ class AEEA_Engine:
                             self._on_toe()
 
         if st.GF:
-            self.OnReInit()
-            st.GF = False
+            if getattr(self, "_replaying_history", False):
+                # During history replay a branch reset must not wipe the
+                # replay in progress. Clear the flag and keep determining.
+                self._replay_saw_gf = True
+                st.GF = False
+            else:
+                self.OnReInit()
+                st.GF = False
 
         # M-2: tick-log block placed after all state-machine work.
         if self._tick_log_counter >= 100:
@@ -4964,18 +5089,11 @@ class AEEA_Engine:
             })
             if len(self.ohlcv_history) > 200:
                 self.ohlcv_history = self.ohlcv_history[-200:]
-            # FIX (200-bar determination): re-determine the full indicator
-            # matrix from the new tail of history on EVERY bar close, so
-            # iA/cA/kA/lA, iATR/iStdDev, iIHKk/iIHKt stay determined by
-            # history. The original only populated once at start_feed and
-            # otherwise relied on the per-tick _normalize calls inside the
-            # state machine, which leave most columns stale.
-            if len(self.ohlcv_history) >= MIN_HISTORY_WINDOW:
-                try:
-                    with _ENGINE_LOCK:
-                        self._populate_indicator_matrix_locked()
-                except Exception:
-                    logger.exception("bar-close re-populate failed")
+            # No re-determine here. Full determination happens at
+            # seed / reset / symbol change via _replay_history_locked.
+            # The live tick path (_on_point / _on_bar) already recomputes
+            # every matrix column each tick, so re-populating on every
+            # bar close was redundant and never determined state.
             logger.info(f"📊 BAR CLOSE #{self.state.bar_close_count} at {timestamp.isoformat()} close={price_data.close} volume={price_data.volume} provider={provider} (ohlcv={len(self.ohlcv_history)})")
         else:
             self._bar_open = False
@@ -5414,6 +5532,8 @@ class AEEA_Engine:
             return {"error": "change_symbol_exception", "detail": str(e), "symbol": new_symbol}
 
     def _project_arc_length(self, trigger: str = "manual_refresh") -> None:
+        if getattr(self, "_replaying_history", False):
+            return
         st = self.state
         if len(self.ohlcv_history) < min(MIN_HISTORY_WINDOW, 20):
             st.projection_path = []
@@ -5748,6 +5868,12 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
             paused = False
         return {"ok": True, "simulated": True, "symbol": SYMBOL, "price": str(getattr(eng.state, "price", "")), "paused": paused, "signal_status": st, "orders": orders, "settings": settings}
     if eng is None:
+        if action == "symbol" and not str(params.get("symbol") or params.get("sym") or "").strip():
+            supported = list(SYMBOL_MAP.keys())[:10]
+            return {"ok": True, "symbol": SYMBOL, "current": SYMBOL, "no_arg": True,
+                    "price": "", "provider": "", "bars": 0,
+                    "supported": supported, "supported_count": len(SYMBOL_MAP),
+                    "simulated": True}
         return {"error": "engine not started", "simulated": True}
     try:
         if action == "pause":
@@ -5899,7 +6025,6 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
             prev_signals = len(eng.state.signal_history)
             prev_m = eng.state.authoritative_m
             prev_n = eng.state.authoritative_n
-            eng.OnReInit()
             redet = eng._redetermine_from_history_locked(trigger="reset")
             return {"ok": True, "reset": True, "bars": redet.get("bars", 0),
                     "engine_initialized": bool(eng.state.FG),
@@ -6185,6 +6310,70 @@ def _bot_format_result(action: str, out: Dict[str, Any]) -> str:
     # Generic JSON fallback, truncated for Telegram
     return "SIMULATED: " + json.dumps(out, default=str)[:1500]
 
+_BOT_SPLIT_TAILS = {
+    ("start", "feed"): "start_feed",
+    ("stop", "feed"): "stop_feed",
+    ("test", "push"): "test_push",
+    ("rebuild", "yf"): "rebuild_yf",
+    ("apply", "settings"): "apply_settings",
+}
+
+def _bot_normalize_command(cmd: str, args: list) -> tuple:
+    """Join split commands: /start feed -> start_feed, /test push -> test_push.
+
+    Telegram can deliver /start_feed as /start + _feed, or a user can type
+    a space. Either way the intent is the underscored command. Hyphen and
+    underscore spellings are treated as the same command.
+    """
+    c = (cmd or "").strip().lower().replace("-", "_")
+    a = list(args or [])
+    if a:
+        joined = _BOT_SPLIT_TAILS.get((c, a[0].lower().replace("-", "_")))
+        if joined:
+            return joined, a[1:]
+    return c, a
+
+def _bot_extract_command(text: str, entities: Any = None) -> tuple:
+    """Extract (cmd, args) from one inbound Telegram text.
+
+    If a bot_command entity is present it is Telegram's authoritative
+    parse, so use its span, then append any immediately following _...
+    continuation up to the next space (Telegram can deliver /start_feed
+    as entity /start plus continuation _feed). Otherwise use the first
+    whitespace token. Then join split tails via _bot_normalize_command.
+    """
+    raw = (text or "").strip()
+    if not raw.startswith("/"):
+        return "", []
+    cmd_token = ""
+    rest = ""
+    if entities:
+        try:
+            for ent in entities:
+                if isinstance(ent, dict) and ent.get("type") == "bot_command":
+                    off = int(ent.get("offset", 0))
+                    ln = int(ent.get("length", 0))
+                    if 0 <= off < len(raw) and ln > 0:
+                        cmd_token = raw[off:off + ln]
+                        after = raw[off + ln:]
+                        # Continuation such as _feed with no space.
+                        m = re.match(r"(_[A-Za-z0-9_]+)", after)
+                        if m:
+                            cmd_token = cmd_token + m.group(1)
+                            rest = after[m.end():]
+                        else:
+                            rest = after
+                        break
+        except Exception:
+            cmd_token = ""
+    if not cmd_token:
+        parts = raw.split(None, 1)
+        cmd_token = parts[0]
+        rest = parts[1] if len(parts) > 1 else ""
+    cmd = cmd_token.split("@")[0].lower().lstrip("/")
+    args = rest.split() if rest.strip() else []
+    return _bot_normalize_command(cmd, args)
+
 def _bot_handle_text(text: str, chat_id: Any, user_id: Any, engine: Any = None, source: str = "bot") -> Dict[str, Any]:
     """Parse one inbound Telegram text: /commands or JSON relay. Returns _execute_control result."""
     raw = (text or "").strip()
@@ -6204,9 +6393,7 @@ def _bot_handle_text(text: str, chat_id: Any, user_id: Any, engine: Any = None, 
     if not raw.startswith("/"):
         # Plain text that is not a command: treat as help hint
         return {"ok": True, "help": "Send /help for commands. JSON relay also accepted: {\"action\":\"symbol\",\"symbol\":\"ETH-USD\"}", "simulated": True}
-    parts = raw.split()
-    cmd = parts[0].split("@")[0].lower().lstrip("/")
-    args = parts[1:]
+    cmd, args = _bot_extract_command(raw, None)
     if cmd in ("help", "start"):
         return _execute_control("help", {}, source=source, engine=engine)
     if cmd == "whoami":
@@ -6277,7 +6464,7 @@ def _bot_handle_update(update: Dict[str, Any], engine: Any = None) -> None:
                     parsed = json.loads(payload)
                     action = str(parsed.get("action", "help"))
                 elif payload.strip().startswith("/"):
-                    action = payload.strip().split()[0].split("@")[0].lower().lstrip("/")
+                    action, _a = _bot_extract_command(payload.strip(), None)
             except Exception:
                 action = "help"
             _send_via_bot_api(_bot_format_result(action, out))
@@ -6285,13 +6472,13 @@ def _bot_handle_update(update: Dict[str, Any], engine: Any = None) -> None:
         text = msg.get("text") or msg.get("caption") or ""
         if not text:
             return
+        # Pass entities so _bot_extract_command can use Telegram's
+        # authoritative bot_command span instead of whitespace splitting.
+        _orig_handle = _bot_handle_text
         out = _bot_handle_text(str(text), chat_id, (msg.get("from") or {}).get("id"), engine=engine, source="bot")
-        # FIX: plain (non-command) text is a help hint, not a status report.
-        # The old code formatted it with the "status" formatter, which
-        # produced a half-empty status block instead of the help hint.
         cmd = "help"
         if text.strip().startswith("/"):
-            cmd = text.strip().split()[0].split("@")[0].lower().lstrip("/")
+            cmd, _a = _bot_extract_command(text.strip(), msg.get("entities") or msg.get("caption_entities"))
         elif text.strip().startswith("{"):
             try:
                 cmd = str(json.loads(text).get("action", "help"))

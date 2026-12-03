@@ -1,3 +1,9 @@
+# main.py - UPDATED: console-disconnect fix (output-only)
+#  - LOG_LEVEL env controls console verbosity (default INFO)
+#  - Console INFO suppressed during 200-bar history replay (ring /log still keeps all records)
+#  - Dashboard link printed once at startup + every 10 iterations, not every iteration
+#  - Duplicate logger.info for dashboard preview/OFF removed (print already shows it)
+#  - No engine / signal / FVG / projection / order logic changed
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
@@ -1350,6 +1356,25 @@ logger.addHandler(_ring_handler)
 # handler to this logger so `python3 main.py` always prints.
 _console_handler = logging.StreamHandler(sys.stdout)
 _console_handler.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
+# UPDATED (console-disconnect fix):
+# - LOG_LEVEL env controls console verbosity (default INFO, set LOG_LEVEL=WARNING to silence INFO).
+# - During history replay (_REPLAYING_HISTORY=True, 200 bars) the dispatch
+#   sub-blocks + _on_goe/_on_toe emit INFO on every tick -> thousands of
+#   lines in seconds, which floods Cloud Shell / preview terminals.
+#   Suppress INFO on the CONSOLE handler only during replay; WARNING+ still
+#   shows, and the ring handler (dashboard /log) still keeps every record.
+#   No trading / signal logic changed - this is output-only.
+_LOG_LEVELS = {"DEBUG": logging.DEBUG, "INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR, "CRITICAL": logging.CRITICAL}
+_console_handler.setLevel(_LOG_LEVELS.get(str(os.getenv("LOG_LEVEL", "INFO")).strip().upper(), logging.INFO))
+class _ReplaySuppressFilter(logging.Filter):
+    def filter(self, record):
+        try:
+            if _REPLAYING_HISTORY and record.levelno < logging.WARNING:
+                return False
+        except Exception:
+            pass
+        return True
+_console_handler.addFilter(_ReplaySuppressFilter())
 logger.addHandler(_console_handler)
 logger.setLevel(logging.INFO)
 logger.propagate = False
@@ -6694,11 +6719,11 @@ def main():
         print(f"Dashboard preview: {_dash_preview}" if _dash_preview else f"Dashboard: {_dash_loopback}", flush=True)
         print(f"Dashboard local: {_dash_loopback}", flush=True)
         print(f"Dashboard: in Cloud Shell click Web Preview -> Preview on port {_dash_port} (must match DASHBOARD_PORT)", flush=True)
-        logger.info(f"Dashboard preview: {_dash_preview}" if _dash_preview else f"Dashboard: {_dash_loopback}")
-        logger.info(f"Dashboard local: {_dash_loopback}")
+        # UPDATED: print() above already shows these two lines - do not duplicate
+        # them via logger.info, it doubled startup console output.
     elif _dash_status == "off":
         print(f"Dashboard: OFF (ENABLE_DASHBOARD=0) - set ENABLE_DASHBOARD=1 and restart to enable. Preview port must match DASHBOARD_PORT={os.getenv('DASHBOARD_PORT', '8080')}", flush=True)
-        logger.info("Dashboard: OFF (ENABLE_DASHBOARD=0)")
+        # UPDATED: print() above already shows OFF - no duplicate logger.info.
         _dash_link = None
     else:
         _dash_port_fallback = os.getenv("DASHBOARD_PORT", "8080")
@@ -6752,11 +6777,13 @@ def main():
                     )
                 except Exception:
                     logger.exception(f"Feed iteration #{iteration} failed")
-            # FIX (audit P1): re-print dashboard link as the LAST line after
-            # EVERY iteration, not every 10 ticks. This is what keeps it
-            # ahead of the cursor at all times. When OFF/FAILED, print nothing
-            # here (OFF/FAILED was already printed once at startup).
-            if _dash_status == "on":
+            # UPDATED (console-disconnect fix): re-print dashboard link only
+            # every 10 iterations, not every iteration. Every-iteration print
+            # + INFO logs flooded the terminal / preview websocket and made
+            # the console look disconnected after ~1 min. Startup already
+            # prints the link once; every 10th iteration is enough to keep
+            # it findable. When OFF/FAILED, print nothing here.
+            if _dash_status == "on" and (iteration == 1 or iteration % 10 == 0):
                 _line_preview = _dash_preview or _dash_loopback
                 print(f"Dashboard: {_line_preview} | Local: {_dash_loopback} | Web Preview -> Preview on port {_dash_port}", flush=True)
             time.sleep(UPDATE_INTERVAL)

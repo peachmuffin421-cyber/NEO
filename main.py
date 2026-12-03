@@ -4692,11 +4692,7 @@ class AEEA_Engine:
         ``/start_feed`` is an idempotent re-seed + resume: it also clears
         the dashboard pause flag so the feed runs again.
         """
-        try:
-            import dashboard as _dm
-            _dm.PAUSED["paused"] = False
-        except Exception:
-            pass
+        _set_dashboard_paused(False)
         try:
             self._consecutive_zero_prices = 0
         except Exception:
@@ -5697,6 +5693,44 @@ class AEEA_Engine:
         }
 
 
+
+# --- Single dashboard helpers (removes 11x `import dashboard` duplication) ---
+def _dashboard_module():
+    try:
+        import dashboard as _dm
+        return _dm
+    except Exception:
+        return None
+
+def _dashboard_paused() -> bool:
+    dm = _dashboard_module()
+    try:
+        return bool(getattr(dm, "PAUSED", {}).get("paused", False)) if dm is not None else False
+    except Exception:
+        return False
+
+def _set_dashboard_paused(v: bool) -> None:
+    dm = _dashboard_module()
+    if dm is not None:
+        try:
+            dm.PAUSED["paused"] = bool(v)
+        except Exception:
+            pass
+
+def _dashboard_manual_fvg():
+    dm = _dashboard_module()
+    try:
+        return list(getattr(dm, "MANUAL_FVG", []) or [])
+    except Exception:
+        return []
+
+def _dashboard_engine():
+    dm = _dashboard_module()
+    try:
+        return getattr(dm, "ENGINE", None) if dm is not None else None
+    except Exception:
+        return None
+
 # ============================================================================
 # BOT RELAY - getUpdates POLLING + SHARED CONTROL HANDLER (P0)
 # Single handler for both input paths:
@@ -5742,13 +5776,7 @@ def _bot_welcome_text(eng: Any = None) -> str:
     engine has not started yet, so ``/help`` never answers "engine not
     started" (that was one of the ways ``/help`` looked unresponsive).
     """
-    feed_status = "✅ Active"
-    try:
-        import dashboard as _dm
-        if bool(getattr(_dm, "PAUSED", {}).get("paused", False)):
-            feed_status = "⏸️ Paused"
-    except Exception:
-        pass
+    feed_status = "⏸️ Paused" if _dashboard_paused() else "✅ Active"
     engine_status = "𝒜₄ Waiting for data"
     bar_closes = 0
     signals = 0
@@ -5807,27 +5835,27 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
     params = dict(params or {})
     action = str(action or "").strip().lower()
     _bot_log(source, f"{action} {params}")
+    def _at(arr, i, default="0"):
+        try:
+            return str(arr[i]) if 0 <= i < len(arr) else default
+        except Exception:
+            return default
+    def _symbol_no_arg(eng_inner):
+        supported = list(SYMBOL_MAP.keys())[:10]
+        return {"ok": True, "symbol": SYMBOL, "current": SYMBOL, "no_arg": True,
+                "price": str(getattr(eng_inner.state, "price", "")) if eng_inner is not None else "",
+                "provider": str(getattr(eng_inner.state, "last_provider", "")) if eng_inner is not None else "",
+                "bars": len(getattr(eng_inner, "ohlcv_history", [])) if eng_inner is not None else 0,
+                "supported": supported, "supported_count": len(SYMBOL_MAP), "simulated": True}
     eng = engine
     if eng is None:
-        try:
-            import dashboard as _dm
-            eng = getattr(_dm, "ENGINE", None)
-        except Exception:
-            eng = None
+        eng = _dashboard_engine()
     # Actions that do not need the engine
     if action == "pause":
-        try:
-            import dashboard as _dm2
-            _dm2.PAUSED["paused"] = True
-        except Exception:
-            pass
+        _set_dashboard_paused(True)
         return {"ok": True, "paused": True, "simulated": True}
     if action == "resume":
-        try:
-            import dashboard as _dm2
-            _dm2.PAUSED["paused"] = False
-        except Exception:
-            pass
+        _set_dashboard_paused(False)
         return {"ok": True, "paused": False, "simulated": True}
     if action in ("help", "/help", "start", "/start"):
         # FIX (bot unresponsive): /help and /start return the full original
@@ -5862,48 +5890,21 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
             settings = eng.get_settings()
         except Exception:
             settings = {}
-        try:
-            paused = bool(__import__("dashboard").PAUSED.get("paused", False))
-        except Exception:
-            paused = False
+        paused = _dashboard_paused()
         return {"ok": True, "simulated": True, "symbol": SYMBOL, "price": str(getattr(eng.state, "price", "")), "paused": paused, "signal_status": st, "orders": orders, "settings": settings}
     if eng is None:
         if action == "symbol" and not str(params.get("symbol") or params.get("sym") or "").strip():
-            supported = list(SYMBOL_MAP.keys())[:10]
-            return {"ok": True, "symbol": SYMBOL, "current": SYMBOL, "no_arg": True,
-                    "price": "", "provider": "", "bars": 0,
-                    "supported": supported, "supported_count": len(SYMBOL_MAP),
-                    "simulated": True}
-        return {"error": "engine not started", "simulated": True}
+            return _symbol_no_arg(None)
+        if action in ("fvg_add", "fvg_clear", "health"):
+            pass  # handled below without engine
+        else:
+            return {"error": "engine not started", "simulated": True}
     try:
-        if action == "pause":
-            try:
-                import dashboard as _dm2
-                _dm2.PAUSED["paused"] = True
-            except Exception:
-                pass
-            return {"ok": True, "paused": True, "simulated": True}
-        if action == "resume":
-            try:
-                import dashboard as _dm2
-                _dm2.PAUSED["paused"] = False
-            except Exception:
-                pass
-            return {"ok": True, "paused": False, "simulated": True}
         if action == "symbol":
             sym = str(params.get("symbol") or params.get("sym") or "").strip().upper()
             if not sym:
-                # Original /symbol with no argument: show current symbol,
-                # usage, examples, and the first supported symbols - NOT
-                # an error. The old "symbol_required" error is what made
-                # a bare /symbol look unresponsive.
-                supported = list(SYMBOL_MAP.keys())[:10]
-                return {"ok": True, "symbol": SYMBOL, "current": SYMBOL, "no_arg": True,
-                        "price": str(getattr(eng.state, "price", "")),
-                        "provider": str(getattr(eng.state, "last_provider", "")),
-                        "bars": len(getattr(eng, "ohlcv_history", [])),
-                        "supported": supported, "supported_count": len(SYMBOL_MAP),
-                        "simulated": True}
+                # Original /symbol with no argument - NOT an error.
+                return _symbol_no_arg(eng)
             out = eng.change_symbol(sym)
             if isinstance(out, dict):
                 out["simulated"] = True
@@ -5949,11 +5950,6 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
             st = eng.state
             ss = eng.get_signal_status()
             idx = st.Z - (st.y + 1)
-            def _at(arr, i):
-                try:
-                    return str(arr[i]) if 0 <= i < len(arr) else "0"
-                except Exception:
-                    return "0"
             return {"ok": True, "regime": ss.get("regime"), "premium": _at(st.Premium, idx),
                     "discount": _at(st.Discount, idx), "hh": _at(st.HH, idx), "ll": _at(st.LL, idx),
                     "m_count": ss.get("m_count"), "n_count": ss.get("n_count"),
@@ -5987,20 +5983,10 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
             # Original /fvg: engine anchors + manual dashboard FVG lines.
             st = eng.state
             idx = st.Z - (st.y + 1)
-            def _at2(arr, i):
-                try:
-                    return str(arr[i]) if 0 <= i < len(arr) else "0"
-                except Exception:
-                    return "0"
-            manual = []
-            try:
-                import dashboard as _dm
-                manual = list(getattr(_dm, "MANUAL_FVG", []) or [])
-            except Exception:
-                manual = []
+            manual = _dashboard_manual_fvg()
             return {"ok": True, "fvg_count": int(st.FVG) + 1, "price": str(st.price),
-                    "last_fvg": str(st.bL or ""), "premium": _at2(st.Premium, idx),
-                    "discount": _at2(st.Discount, idx), "hh": _at2(st.HH, idx), "ll": _at2(st.LL, idx),
+                    "last_fvg": str(st.bL or ""), "premium": _at(st.Premium, idx),
+                    "discount": _at(st.Discount, idx), "hh": _at(st.HH, idx), "ll": _at(st.LL, idx),
                     "manual": manual, "simulated": True}
         if action == "chart":
             # Original /chart: recent signals summary + counts.
@@ -6041,11 +6027,7 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
             # Original /stop_feed: pause the feed loop. The main loop
             # honours dashboard.PAUSED, so this is the same flag /pause
             # sets (kept as its own action for original parity).
-            try:
-                import dashboard as _dm2
-                _dm2.PAUSED["paused"] = True
-            except Exception:
-                pass
+            _set_dashboard_paused(True)
             return {"ok": True, "feed_running": False, "paused": True, "simulated": True}
         if action == "probe":
             # Original /probe, single-repo form: FeedClient.probe() has
@@ -6091,6 +6073,40 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
             if isinstance(out, dict):
                 out["simulated"] = True
             return out
+        if action == "fvg_add":
+            # Dashboard File 1 handles fvg_add locally; this makes the same
+            # action work via bot JSON relay {"action":"fvg_add","price":"..."}.
+            price = str(params.get("price", "")).strip()
+            if not price:
+                return {"error": "price_required", "simulated": True}
+            typ = str(params.get("type", "top")).strip().lower()
+            dm = _dashboard_module()
+            if dm is not None:
+                try:
+                    dm.MANUAL_FVG.append({"price": price, "type": typ if typ in ("top", "bott", "bottom") else "top", "source": "manual", "idx": len(dm.MANUAL_FVG)})
+                except Exception as e:
+                    return {"error": str(e), "simulated": True}
+            return {"ok": True, "fvg": _dashboard_manual_fvg(), "fvgs": _dashboard_manual_fvg(), "simulated": True}
+        if action == "fvg_clear":
+            dm = _dashboard_module()
+            if dm is not None:
+                try:
+                    dm.MANUAL_FVG.clear()
+                except Exception:
+                    pass
+            return {"ok": True, "fvg": [], "fvgs": [], "simulated": True}
+        if action == "health":
+            try:
+                ss = eng.get_signal_status() if eng is not None else {}
+            except Exception:
+                ss = {}
+            return {"ok": True, "simulated": True, "symbol": SYMBOL, "ohlcv_count": int(ss.get("ohlcv_count", 0)), "signal_count": int(ss.get("signal_count", 0)), "bar_close_count": int(ss.get("bar_close_count", 0)), "engine_initialized": bool(ss.get("engine_initialized", False)), "provider": str(ss.get("last_provider", ""))}
+        if action == "rebuild_yf":
+            # _BOT_SPLIT_TAILS maps /rebuild yf -> rebuild_yf, but no handler
+            # existed, so it fell through to unknown_action. Single-repo has
+            # no Yahoo rebuild step (Yahoo is a direct fallback); report that
+            # instead of pretending the command does not exist.
+            return {"ok": True, "detail": "rebuild_yf not needed in single-repo: Yahoo is a direct feed fallback, no rebuild step.", "simulated": True}
         return {"error": "unknown_action", "action": action, "simulated": True}
     except Exception as e:
         logger.exception(f"_execute_control {action} failed")
@@ -6394,30 +6410,48 @@ def _bot_handle_text(text: str, chat_id: Any, user_id: Any, engine: Any = None, 
         # Plain text that is not a command: treat as help hint
         return {"ok": True, "help": "Send /help for commands. JSON relay also accepted: {\"action\":\"symbol\",\"symbol\":\"ETH-USD\"}", "simulated": True}
     cmd, args = _bot_extract_command(raw, None)
-    if cmd in ("help", "start"):
-        return _execute_control("help", {}, source=source, engine=engine)
+    # Table-driven dispatch: one _execute_control call site for the
+    # no-arg commands, instead of one if/return per command.
+    _NO_ARG = {"help", "start", "status", "pause", "resume", "projection", "orders", "settings",
+               "test_push", "regime", "signal", "indicators", "fvg", "chart", "diagnostics",
+               "reset", "start_feed", "stop_feed", "probe", "info", "webapp", "webgui", "mini",
+               "rebuild_yf", "health", "fvg_clear"}
+    if cmd in _NO_ARG:
+        return _execute_control(cmd.replace("-", "_"), {}, source=source, engine=engine)
     if cmd == "whoami":
-        # Thread the inbound ids through so /whoami can report them.
         return _execute_control("whoami", {"_chat_id": chat_id, "_user_id": user_id}, source=source, engine=engine)
-    if cmd == "status":
-        return _execute_control("status", {}, source=source, engine=engine)
     if cmd == "symbol":
         return _execute_control("symbol", {"symbol": args[0] if args else ""}, source=source, engine=engine)
-    if cmd in ("pause", "resume", "projection", "orders", "settings", "test_push", "test-push",
-              "regime", "signal", "indicators", "fvg", "chart", "diagnostics", "reset",
-              "start_feed", "stop_feed", "probe", "info", "webapp", "webgui", "mini"):
-        return _execute_control(cmd.replace("-", "_"), {}, source=source, engine=engine)
     if cmd == "order":
         # /order BUY|SELL [lot] [sl] [tp]
-        side = (args[0] if len(args) > 0 else "BUY").upper()
-        lot = args[1] if len(args) > 1 else "0.01"
-        sl = args[2] if len(args) > 2 else "0"
-        tp = args[3] if len(args) > 3 else "0"
-        return _execute_control("order", {"side": side, "lot": lot, "sl": sl, "tp": tp}, source=source, engine=engine)
+        return _execute_control("order", {"side": (args[0] if args else "BUY").upper(),
+                                          "lot": args[1] if len(args) > 1 else "0.01",
+                                          "sl": args[2] if len(args) > 2 else "0",
+                                          "tp": args[3] if len(args) > 3 else "0"}, source=source, engine=engine)
     if cmd == "close":
-        ticket = args[0] if args else ""
-        return _execute_control("close", {"ticket": ticket}, source=source, engine=engine)
+        return _execute_control("close", {"ticket": args[0] if args else ""}, source=source, engine=engine)
+    if cmd == "fvg_add":
+        return _execute_control("fvg_add", {"price": args[0] if args else "", "type": args[1] if len(args) > 1 else "top"}, source=source, engine=engine)
+    if cmd == "apply_settings":
+        return _execute_control("apply_settings", {}, source=source, engine=engine)
     return {"error": f"unknown_command: /{cmd} - send /help", "simulated": True}
+
+def _bot_action_from_payload(payload: str) -> str:
+    # Single place that derives the format-action from a payload.
+    # _bot_handle_update used to re-parse this in 3 places.
+    p = (payload or "").strip()
+    if p.startswith("{"):
+        try:
+            return str(json.loads(p).get("action", "help"))
+        except Exception:
+            return "help"
+    if p.startswith("/"):
+        try:
+            a, _ = _bot_extract_command(p, None)
+            return a or "help"
+        except Exception:
+            return "help"
+    return "help"
 
 def _bot_handle_update(update: Dict[str, Any], engine: Any = None) -> None:
     """One getUpdates update: message / callback_query / web_app_data. Bound-chat gated."""
@@ -6432,18 +6466,25 @@ def _bot_handle_update(update: Dict[str, Any], engine: Any = None) -> None:
                 return
             data = str(cb.get("data") or "").strip()
             _bot_log("bot_callback", data)
+            # Callback data is "order:BUY:0.01:0:0" / "close:all" / "pause".
+            # Convert to "/order BUY ..." / "/close ..." and reuse the
+            # single _bot_handle_text parser instead of a second parser.
             if ":" in data:
                 segs = data.split(":")
                 if segs[0] == "order":
-                    out = _execute_control("order", {"side": segs[1] if len(segs) > 1 else "BUY", "lot": segs[2] if len(segs) > 2 else "0.01", "sl": segs[3] if len(segs) > 3 else "0", "tp": segs[4] if len(segs) > 4 else "0"}, source="bot_callback", engine=engine)
-                    _send_via_bot_api(_bot_format_result("order", out))
-                    return
-                if segs[0] == "close":
-                    out = _execute_control("close", {"ticket": segs[1] if len(segs) > 1 else "all"}, source="bot_callback", engine=engine)
-                    _send_via_bot_api(_bot_format_result("close", out))
-                    return
-            out = _execute_control(data, {}, source="bot_callback", engine=engine)
-            _send_via_bot_api(_bot_format_result(data, out))
+                    data = "/order " + " ".join(segs[1:])
+                    action = "order"
+                elif segs[0] == "close":
+                    data = "/close " + (segs[1] if len(segs) > 1 else "all")
+                    action = "close"
+                else:
+                    action = _bot_action_from_payload(data)
+            else:
+                action = _bot_action_from_payload("/" + data) if not data.startswith("/") else _bot_action_from_payload(data)
+                if not data.startswith("/"):
+                    data = "/" + data
+            out = _bot_handle_text(data, chat_id, None, engine=engine, source="bot_callback")
+            _send_via_bot_api(_bot_format_result(action, out))
             return
         if not msg:
             return
@@ -6457,33 +6498,21 @@ def _bot_handle_update(update: Dict[str, Any], engine: Any = None) -> None:
             payload = str(wad.get("data") or "")
             _bot_log("bot_webapp", payload)
             out = _bot_handle_text(payload, chat_id, (msg.get("from") or {}).get("id"), engine=engine, source="bot_webapp")
-            # If web_app_data was a plain command JSON, out already ran; reply with formatted result
-            action = "help"
-            try:
-                if payload.strip().startswith("{"):
-                    parsed = json.loads(payload)
-                    action = str(parsed.get("action", "help"))
-                elif payload.strip().startswith("/"):
-                    action, _a = _bot_extract_command(payload.strip(), None)
-            except Exception:
-                action = "help"
-            _send_via_bot_api(_bot_format_result(action, out))
+            _send_via_bot_api(_bot_format_result(_bot_action_from_payload(payload), out))
             return
         text = msg.get("text") or msg.get("caption") or ""
         if not text:
             return
-        # Pass entities so _bot_extract_command can use Telegram's
-        # authoritative bot_command span instead of whitespace splitting.
-        _orig_handle = _bot_handle_text
         out = _bot_handle_text(str(text), chat_id, (msg.get("from") or {}).get("id"), engine=engine, source="bot")
-        cmd = "help"
-        if text.strip().startswith("/"):
-            cmd, _a = _bot_extract_command(text.strip(), msg.get("entities") or msg.get("caption_entities"))
-        elif text.strip().startswith("{"):
+        # Format-action: prefer Telegram's entity parse when present,
+        # else the single payload helper.
+        if text.strip().startswith("/") and (msg.get("entities") or msg.get("caption_entities")):
             try:
-                cmd = str(json.loads(text).get("action", "help"))
+                cmd, _a = _bot_extract_command(text.strip(), msg.get("entities") or msg.get("caption_entities"))
             except Exception:
-                cmd = "help"
+                cmd = _bot_action_from_payload(text)
+        else:
+            cmd = _bot_action_from_payload(text)
         _send_via_bot_api(_bot_format_result(cmd, out))
     except Exception:
         logger.exception("bot update handling failed")
@@ -6549,11 +6578,6 @@ def _dashboard_links(port: int):
         return preview, loopback
     return None, loopback
 
-
-def _dashboard_link(port: int) -> str:
-    """Back-compat helper: preview URL if available, else loopback."""
-    preview, loopback = _dashboard_links(port)
-    return preview or loopback
 
 
 def _verify_dashboard(port: int, timeout_s: float = 2.0) -> bool:
@@ -6709,11 +6733,7 @@ def main():
         while True:
             iteration += 1
             # Dashboard pause: main loop honours dashboard.PAUSED.
-            try:
-                import dashboard as _dm
-                paused = bool(getattr(_dm, "PAUSED", {}).get("paused", False))
-            except Exception:
-                paused = False
+            paused = _dashboard_paused()
             if paused:
                 logger.info(f"itr#{iteration} paused via dashboard; feed skipped")
             else:

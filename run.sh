@@ -30,19 +30,24 @@
 # pushes are emitted during replay. Do not Ctrl+C during it unless you
 # mean to stop the engine.
 #
-# Usage:
-#   bash run.sh              # normal run: prompts for token every restart
-#   bash run.sh --help       # usage, no prompts, no .env write
-#   bash run.sh --check      # compile main.py + dashboard.py, validate
-#                            # config, report, exit 0. No prompts, no
-#                            # .env write, engine is NOT started.
+# Usage: bash run.sh [--help] [--check]  (see --help for full usage)
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# --- Single source of truth for var lists (was 4 copies of PUSH_* list, 3 of the rest) ---
+_NON_TOKEN_VARS=(TELEGRAM_CHAT_ID SYMBOL UPDATE_INTERVAL ENABLE_DASHBOARD DASHBOARD_PORT ENABLE_DASHBOARD_CONTROLS DASHBOARD_TOKEN)
+_PUSH_VARS=(PUSH_ON_SIGNAL PUSH_ON_EXECUTION PUSH_ON_FVG PUSH_ON_CLOSE PUSH_DEDUP_WINDOW_MS)
+_ALL_VARS=("${_NON_TOKEN_VARS[@]}" "${_PUSH_VARS[@]}")
+
 # --- 0. CLI args (before any prompt or .env write) ---
 _CHECK_ONLY=0
-if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ] || [ "${1:-}" = "help" ]; then
-  cat >&2 <<'EOF'
+if [ $# -gt 1 ]; then
+  echo "run.sh takes at most one argument: --help or --check" >&2
+  exit 2
+fi
+case "${1:-}" in
+  --help|-h|help)
+    cat >&2 <<'EOF'
 Usage: bash run.sh [--help] [--check]
   (no args)   Start the engine in the foreground. Prompts for
               TELEGRAM_BOT_TOKEN every restart (never saved).
@@ -56,21 +61,14 @@ Env overrides (shell-exported vars win over .env, and are saved back):
   PUSH_ON_SIGNAL PUSH_ON_EXECUTION PUSH_ON_FVG PUSH_ON_CLOSE
   PUSH_DEDUP_WINDOW_MS
 EOF
-  exit 0
-fi
-if [ "${1:-}" = "--check" ] || [ "${1:-}" = "--dry-run" ]; then
-  _CHECK_ONLY=1
-fi
-if [ $# -gt 1 ]; then
-  echo "run.sh takes at most one argument: --help or --check" >&2
-  exit 2
-fi
-if [ $# -eq 1 ] && [ "$_CHECK_ONLY" = "0" ]; then
-  echo "Unknown argument: $1 (use --help or --check)" >&2
-  exit 2
-fi
+    exit 0
+    ;;
+  --check|--dry-run) _CHECK_ONLY=1 ;;
+  "") : ;;
+  *) echo "Unknown argument: $1 (use --help or --check)" >&2; exit 2 ;;
+esac
 
-# --- Helpers ---
+# --- Helpers (one copy each; previously each prompt / preflight was inlined 2-3x) ---
 # Strip any token line from a file (never let the token persist).
 _strip_token_line() {
   # $1 = file. Removes lines starting with TELEGRAM_BOT_TOKEN= (with optional export).
@@ -81,13 +79,62 @@ _strip_token_line() {
   fi
 }
 
+# Single prompt helper for all three prompts (chat / dashboard token / bot token).
+# Was 3x: printf + read + empty-check + strip + empty-check again.
+# $1 = var name, $2 = prompt text, $3 = 1 for hidden (read -s), 0 for visible.
+# FIX vs original: DASHBOARD_TOKEN empty was accepted despite its own
+# "is required" message. Now all three enforce non-empty, same message.
+_prompt_required() {
+  local _var="$1" _prompt="$2" _hidden="${3:-0}" _val=""
+  printf '%s' "$_prompt" >&2
+  if [ "$_hidden" = "1" ]; then
+    if ! IFS= read -r -s _val; then echo "$_var is required." >&2; exit 2; fi
+    echo "" >&2
+  else
+    if ! IFS= read -r _val; then echo "$_var is required." >&2; exit 2; fi
+  fi
+  _val="$(printf '%s' "$_val" | tr -d '[:space:]')"
+  if [ -z "$_val" ]; then echo "$_var is required." >&2; exit 2; fi
+  printf -v "$_var" '%s' "$_val"
+}
+
+# Single preflight: python3 + main.py + dashboard.py existence.
+# Was 2x (once in --check, once before exec). --check adds py_compile + report;
+# normal run adds the port-in-use warning. Neither prompts nor writes .env.
+_preflight() {
+  if ! command -v python3 >/dev/null 2>&1; then echo "python3 not found on PATH." >&2; exit 2; fi
+  if [ ! -f main.py ]; then echo "main.py not found in $(pwd) - run this script from the repo directory." >&2; exit 2; fi
+  if [ "${ENABLE_DASHBOARD:-0}" = "1" ] && [ ! -f dashboard.py ]; then echo "ENABLE_DASHBOARD=1 but dashboard.py not found in $(pwd)." >&2; exit 2; fi
+}
+
+# Single .env writer: atomic (.env.tmp -> .env), mode 600, never includes token.
+# Was inlined once but iterated the same var lists a 2nd/3rd time for export.
+_write_env() {
+  {
+    for _v in "${_NON_TOKEN_VARS[@]}"; do
+      printf '%s=%q\n' "$_v" "${!_v:-}"
+    done
+    for _v in "${_PUSH_VARS[@]}"; do
+      if [ -n "${!_v:-}" ]; then printf '%s=%q\n' "$_v" "${!_v}"; fi
+    done
+  } > .env.tmp
+  mv .env.tmp .env
+  chmod 600 .env
+}
+
+# Single exporter for this run: non-token vars + any set PUSH_* vars.
+_export_all() {
+  for _v in "${_NON_TOKEN_VARS[@]}"; do export "$_v"; done
+  for _v in "${_PUSH_VARS[@]}"; do if [ -n "${!_v:-}" ]; then export "$_v"; fi; done
+}
+
 # --- 1. Load .env if present (token stripped first) ---
 # Shell-exported vars win over .env: if you run
 #   SYMBOL=ETH-USD bash run.sh
 # that value is used for this run AND saved back to .env below.
 # .env only fills in vars the shell did not already export.
 _shell_vars=()
-for _v in TELEGRAM_CHAT_ID SYMBOL UPDATE_INTERVAL ENABLE_DASHBOARD DASHBOARD_PORT ENABLE_DASHBOARD_CONTROLS DASHBOARD_TOKEN PUSH_ON_SIGNAL PUSH_ON_EXECUTION PUSH_ON_FVG PUSH_ON_CLOSE PUSH_DEDUP_WINDOW_MS; do
+for _v in "${_ALL_VARS[@]}"; do
   if [ -n "${!_v+x}" ]; then
     _shell_vars+=("$_v")
     printf -v "_SHELL_SAVED_$_v" '%s' "${!_v}"
@@ -101,7 +148,7 @@ if [ -f .env ]; then
   set +a
 fi
 # Restore shell-exported values (they take precedence over .env).
-for _v in "${_shell_vars[@]}"; do
+for _v in "${_shell_vars[@]:-}"; do
   _tmp="_SHELL_SAVED_$_v"
   printf -v "$_v" '%s' "${!_tmp}"
   unset "$_tmp"
@@ -132,11 +179,9 @@ for _v in ENABLE_DASHBOARD ENABLE_DASHBOARD_CONTROLS; do
 done
 unset _v
 
-# --- 2c. --check: compile + preflight, then exit before any prompt or .env write ---
+# --- 2c. --check: preflight + compile + report, then exit before any prompt or .env write ---
 if [ "$_CHECK_ONLY" = "1" ]; then
-  if ! command -v python3 >/dev/null 2>&1; then echo "python3 not found on PATH." >&2; exit 2; fi
-  if [ ! -f main.py ]; then echo "main.py not found in $(pwd)." >&2; exit 2; fi
-  if [ "${ENABLE_DASHBOARD:-0}" = "1" ] && [ ! -f dashboard.py ]; then echo "ENABLE_DASHBOARD=1 but dashboard.py not found in $(pwd)." >&2; exit 2; fi
+  _preflight
   python3 -m py_compile main.py || exit 2
   if [ -f dashboard.py ]; then python3 -m py_compile dashboard.py || exit 2; fi
   echo "check OK: main.py + dashboard.py compile." >&2
@@ -150,52 +195,21 @@ fi
 # Chat is persisted, so this prompt only fires on the very first run
 # (or when .env / env has no chat id). Token is NOT prompted here.
 if [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
-  printf 'Enter TELEGRAM_CHAT_ID (saved to .env, asked once): ' >&2
-  if ! IFS= read -r TELEGRAM_CHAT_ID; then
-    echo "TELEGRAM_CHAT_ID is required." >&2
-    exit 2
-  fi
-  TELEGRAM_CHAT_ID="$(printf '%s' "$TELEGRAM_CHAT_ID" | tr -d '[:space:]')"
-  if [ -z "$TELEGRAM_CHAT_ID" ]; then
-    echo "TELEGRAM_CHAT_ID is required." >&2
-    exit 2
-  fi
+  _prompt_required TELEGRAM_CHAT_ID 'Enter TELEGRAM_CHAT_ID (saved to .env, asked once): ' 0
 fi
 
 # --- 4. DASHBOARD_TOKEN: only needed when controls are on ---
 # It is a non-bot-token var, so per your rule it IS saved to .env.
 # Prompted (hidden) only when controls are on and it is still empty.
 if [ "${ENABLE_DASHBOARD_CONTROLS:-0}" = "1" ] && [ -z "${DASHBOARD_TOKEN:-}" ]; then
-  printf 'Enter DASHBOARD_TOKEN (hidden, saved to .env): ' >&2
-  if ! IFS= read -r -s DASHBOARD_TOKEN; then
-    echo "DASHBOARD_TOKEN is required when ENABLE_DASHBOARD_CONTROLS=1." >&2
-    exit 2
-  fi
-  echo "" >&2
+  _prompt_required DASHBOARD_TOKEN 'Enter DASHBOARD_TOKEN (hidden, saved to .env): ' 1
 fi
 
 # --- 5. Save every non-token var back to .env (exported + saved) ---
-# Writes atomically (.env.tmp -> .env), mode 600, never includes the token.
-{
-  printf 'TELEGRAM_CHAT_ID=%q\n' "$TELEGRAM_CHAT_ID"
-  printf 'SYMBOL=%q\n' "$SYMBOL"
-  printf 'UPDATE_INTERVAL=%q\n' "$UPDATE_INTERVAL"
-  printf 'ENABLE_DASHBOARD=%q\n' "$ENABLE_DASHBOARD"
-  printf 'DASHBOARD_PORT=%q\n' "$DASHBOARD_PORT"
-  printf 'ENABLE_DASHBOARD_CONTROLS=%q\n' "$ENABLE_DASHBOARD_CONTROLS"
-  printf 'DASHBOARD_TOKEN=%q\n' "$DASHBOARD_TOKEN"
-  # Preserve any PUSH_* vars that were in the environment, if set.
-  for _v in PUSH_ON_SIGNAL PUSH_ON_EXECUTION PUSH_ON_FVG PUSH_ON_CLOSE PUSH_DEDUP_WINDOW_MS; do
-    if [ -n "${!_v:-}" ]; then
-      printf '%s=%q\n' "$_v" "${!_v}"
-    fi
-  done
-} > .env.tmp
-mv .env.tmp .env
-chmod 600 .env
+_write_env
 
 # --- 6. Export every non-token var for main.py (this run) ---
-export TELEGRAM_CHAT_ID SYMBOL UPDATE_INTERVAL ENABLE_DASHBOARD DASHBOARD_PORT ENABLE_DASHBOARD_CONTROLS DASHBOARD_TOKEN
+_export_all
 
 # FIX (audit): make dashboard ON/OFF visible before token prompt, so off-by-default
 # is not silent. .env pins ENABLE_DASHBOARD=0 after first run; this line shows it.
@@ -209,34 +223,20 @@ if [ "${ENABLE_DASHBOARD:-0}" = "1" ]; then
 else
   echo "Dashboard: OFF (ENABLE_DASHBOARD=0) - run with ENABLE_DASHBOARD=1 to enable, e.g. ENABLE_DASHBOARD=1 bash run.sh" >&2
 fi
-for _v in PUSH_ON_SIGNAL PUSH_ON_EXECUTION PUSH_ON_FVG PUSH_ON_CLOSE PUSH_DEDUP_WINDOW_MS; do
-  if [ -n "${!_v:-}" ]; then export "$_v"; fi
-done
 
 # --- 7. Prompt for TELEGRAM_BOT_TOKEN EVERY session restart ---
 # Never read from .env (it is stripped above), never written to .env.
 # If the token is already exported in THIS shell (e.g. CI / already-exported
 # for this session), reuse it for this run only. A fresh shell has no token,
 # so it prompts. That is the "prompt per session restart" behaviour.
+# Order matters: this is AFTER _write_env, so the token can never land in .env.
 if [ -z "${TELEGRAM_BOT_TOKEN:-}" ]; then
-  printf 'Enter TELEGRAM_BOT_TOKEN (hidden, NOT saved, this session only): ' >&2
-  if ! IFS= read -r -s TELEGRAM_BOT_TOKEN; then
-    echo "TELEGRAM_BOT_TOKEN is required." >&2
-    exit 2
-  fi
-  echo "" >&2
-  TELEGRAM_BOT_TOKEN="$(printf '%s' "$TELEGRAM_BOT_TOKEN" | tr -d '[:space:]')"
-  if [ -z "$TELEGRAM_BOT_TOKEN" ]; then
-    echo "TELEGRAM_BOT_TOKEN is required." >&2
-    exit 2
-  fi
+  _prompt_required TELEGRAM_BOT_TOKEN 'Enter TELEGRAM_BOT_TOKEN (hidden, NOT saved, this session only): ' 1
 fi
 export TELEGRAM_BOT_TOKEN
 
 # --- 8. Preflight, then run ---
-if ! command -v python3 >/dev/null 2>&1; then echo "python3 not found on PATH." >&2; exit 2; fi
-if [ ! -f main.py ]; then echo "main.py not found in $(pwd) - run this script from the repo directory." >&2; exit 2; fi
-if [ "${ENABLE_DASHBOARD:-0}" = "1" ] && [ ! -f dashboard.py ]; then echo "ENABLE_DASHBOARD=1 but dashboard.py not found in $(pwd)." >&2; exit 2; fi
+_preflight
 if [ "${ENABLE_DASHBOARD:-0}" = "1" ]; then
   if ! python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', ${DASHBOARD_PORT})); s.close()" 2>/dev/null; then
     echo "Warning: port ${DASHBOARD_PORT} looks already in use - the dashboard may fail to bind. Stop the other process or set DASHBOARD_PORT." >&2

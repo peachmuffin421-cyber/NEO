@@ -10,8 +10,8 @@ Note: Your native response format is already markdown so there's no need to use 
 # **Prompt:**
 > "Compose a single repo rendition of the exact ÆEA TWA, so no worker agent, that I can run a server from and host the local client side through, which is the same Google Cloud Shell session, but only push notifies to the telegram bot, where the frontend client and backend server need to use the bot as the relay between them, since anything can listen to what happens on the bot and push to it, since direct external access is not possible on an ephemeral code sandbox, retaining full functionalitty of the TWA."
 
-
 # **AE** *EA — Single Repo Rendition*
+
 Single repo, one process, no worker agent, no webhook, no public server.
 
 ## What this is
@@ -23,13 +23,14 @@ A single-repo rendition of the AE EA TWA, runnable from one Google Cloud Shell s
 - `run.sh` — runner: prompts for the bot token every session, persists non-token vars to `.env`
 - `README.md` — this file
 
-## Architecture: bot is the relay
+## Architecture: frontend talks only to its own server, bot is the relay
 
-Direct external access is not possible on an ephemeral sandbox, so the Telegram bot is the relay between frontend and backend.
+The frontend makes **zero external calls**. No `<script src>`, no `https://` URL, no `?backend=`, no Heroku URL, no `telegram-web-app.js`, no hosted WebApp. It talks only to the server in the same session via relative `fetch()` to `/api/*` and `/toasts`, `/signals`, `/ohlcv`, etc. The server does all external listening/pushing.
+
+Direct external access is not possible on an ephemeral sandbox, so the Telegram bot is the relay between frontend and backend for Telegram-side input/output:
 
 - **Outbound:** backend pushes signal / execution / FVG / close notifications via Bot API `sendMessage`.
-- **Inbound:** backend polls Bot API `getUpdates` (outbound HTTPS polling, no inbound port). Messages, callback queries, and WebApp `web_app_data` sent to the bot are picked up, executed, and replied to in the same chat.
-- **Inside client side:** the dashboard calls the same shared handler directly via loopback `POST /api/control`.
+- **Inbound:** backend polls Bot API `getUpdates` (outbound HTTPS polling, no inbound port). Messages and callback queries sent to the bot are picked up, executed, and replied to in the same chat. `main.py` still accepts `web_app_data` if Telegram delivers it (legacy inbound), but the dashboard does **not** use `Telegram.WebApp.sendData()` and does not load the Telegram WebApp script. There is no “Send via Telegram WebApp” button.
 
 One handler for both input paths: `main.py:_execute_control(action, params, source, engine)`.
 
@@ -40,7 +41,7 @@ Only the bound chat (`TELEGRAM_CHAT_ID`) is accepted for bot input. Other chats 
 
 Bot sending retries the whole send up to 3 times on transient network / timeout failures. Parse errors still fall through to a plain-text payload. Hard API errors still stop immediately. A single transient timeout no longer makes `/help` or `/symbol` look unresponsive.
 
-Bot command parsing uses Telegram's authoritative `bot_command` entity span when one is present, then joins split commands: `/start feed` means `/start_feed`, `/stop feed` means `/stop_feed`, `/test push` means `/test_push`, `/apply settings` means `/apply_settings`. Hyphen and underscore spellings are the same command, and an `@BotName` suffix is stripped. Plain text that is not a command returns a help hint, not a half-empty status block.
+Bot command parsing uses Telegram's authoritative `bot_command` entity span when one is present, then joins split commands (see Bot commands). Hyphen and underscore spellings are the same command, and an `@BotName` suffix is stripped. Plain text that is not a command returns a help hint, not a half-empty status block.
 
 ## Execution: SIMULATED, no broker
 
@@ -101,11 +102,9 @@ The Bollinger overlay is a family, not a single band: **58 periods, 3–60 inclu
 
 Controls are a separate opt-in: `ENABLE_DASHBOARD_CONTROLS=1` + `DASHBOARD_TOKEN=<secret>`. Without both, `POST /api/control` returns 403.
 
-When opened inside Telegram as a WebApp, the dashboard detects `Telegram.WebApp.initData` and enables **Send via Telegram WebApp**, which uses `Telegram.WebApp.sendData()` so the command arrives as `web_app_data` and is handled by the same relay path.
-
 ## Bot commands
 
-Send these to the bot in Telegram. All execution is simulated.
+Send these to the bot in Telegram. All execution is simulated (see Execution).
 
 ```
 /help  /start
@@ -114,6 +113,7 @@ Send these to the bot in Telegram. All execution is simulated.
 /signal
 /indicators
 /fvg
+/fvg_add <price> [top|bott]   e.g. /fvg_add 91000 bott
 /chart
 /projection
 /diagnostics
@@ -130,11 +130,14 @@ Send these to the bot in Telegram. All execution is simulated.
 /test_push
 /info
 /probe
+/health
 /webapp
 /whoami
 ```
 
-Split forms work too: `/start feed`, `/stop feed`, `/test push`. `/webgui` and `/mini` route to the same handler as `/webapp`.
+Split forms work too: `/start feed`, `/stop feed`, `/test push`, `/rebuild yf` (no rebuild step exists in single-repo; it answers that Yahoo is a direct fallback). `/webgui` and `/mini` route to the same handler as `/webapp`.
+
+`/webapp` does **not** open a hosted Telegram WebApp and does not return a Heroku / tunnel URL. It returns the local dashboard link (`http://127.0.0.1:<port>/`) plus the Cloud Shell Web Preview hint for that port.
 
 JSON relay format is also accepted:
 
@@ -152,15 +155,15 @@ JSON relay format is also accepted:
 bash run.sh
 ```
 
-`run.sh` behaviour:
+`run.sh` behaviour (one prompt helper, one preflight, one var-list source of truth):
 
-- `TELEGRAM_BOT_TOKEN`: prompted hidden every session restart, exported in memory only, never written to `.env` or disk. If it is already exported in this shell, it is reused for this run only.
+- `TELEGRAM_BOT_TOKEN`: prompted hidden every session restart, exported in memory only, never written to `.env` or disk. If it is already exported in this shell, it is reused for this run only. Prompted **after** `.env` is written, so it can never land in `.env`.
 - Everything else is persisted to `.env` (mode 600) and reloaded next run: `TELEGRAM_CHAT_ID`, `SYMBOL`, `UPDATE_INTERVAL`, `ENABLE_DASHBOARD`, `DASHBOARD_PORT`, `ENABLE_DASHBOARD_CONTROLS`, `DASHBOARD_TOKEN`, plus any `PUSH_*` vars in the environment.
 - If `.env` ever contains a `TELEGRAM_BOT_TOKEN` line, `run.sh` strips it on load and never writes it back.
 - Defaults if unset: `SYMBOL=BTC-USD`, `UPDATE_INTERVAL=30`, `ENABLE_DASHBOARD=1`, `DASHBOARD_PORT=8080`, `ENABLE_DASHBOARD_CONTROLS=0`.
 - Shell-exported vars win over `.env` and are saved back. Values containing spaces are preserved: shell values are saved/restored without space-splitting, and `.env` values are written quoted so they round-trip through `source .env`.
 - Config is validated before starting: `UPDATE_INTERVAL` must be a positive integer, `DASHBOARD_PORT` must be 1–65535, `ENABLE_DASHBOARD` / `ENABLE_DASHBOARD_CONTROLS` must be `0` or `1`. Bad config exits with a clear message instead of a silent engine crash.
-- Preflight before starting: `python3` must exist, `main.py` must exist, `dashboard.py` must exist when the dashboard is enabled. A port that already looks in use prints a warning.
+- Empty `DASHBOARD_TOKEN` is rejected when controls are on, like the other prompts. Preflight before starting: `python3` must exist, `main.py` must exist, `dashboard.py` must exist when the dashboard is enabled. A port that already looks in use prints a warning.
 
 ```bash
 bash run.sh --help    # usage, no prompts, no .env write
@@ -173,10 +176,10 @@ bash run.sh --check   # compile main.py + dashboard.py, validate config, report,
 ## Dashboard endpoints
 
 - `GET /` — TWA-like dashboard HTML
-- `GET /api/state` — live state: price, regime, tick, m/n, signal, OHLCV, projection, orders, settings, FVG, bot log, Bollinger family metadata, `simulated: true`
+- `GET /api/state` — live state: price, regime, tick, m/n (`market_imbalance = m - n - 2`, `market_regime` from that value), signal, OHLCV, projection, orders, settings, FVG, bot log, Bollinger family metadata, `simulated: true`
 - `GET /bollinger` — Bollinger family for the current closes: periods 3–60, multiplier, colors, full `{period: [{upper, lower} | null, …]}` series
 - `GET /health` — `{"ok":true,"dashboard":"twa-like","simulated":true,"bot_relay":"getUpdates-polling"}`
-- `POST /api/control` — `{action, token, ...params}`. Requires controls enabled + `DASHBOARD_TOKEN` (body `token` or `X-Dashboard-Token` header). Actions: `symbol`, `pause`, `resume`, `projection`, `test_push`, `order`, `close`, `orders`, `settings`, `apply_settings`, `status`.
+- `POST /api/control` — `{action, token, ...params}`. Requires controls enabled + `DASHBOARD_TOKEN` (body `token` or `X-Dashboard-Token` header). Actions: all `_execute_control` actions (see Bot commands), plus `fvg_add` / `fvg_clear` handled locally in the dashboard.
 - Original TWA compat: `GET /toasts /signals /ohlcv /fvg /indicators /regime-map /miniapp-state /log /status /orders /settings /projection /diagnostics /handshake`, `POST /projection/refresh /symbol /orders`
 
 ## Feed
@@ -189,7 +192,7 @@ Direct, no Cloudflare Worker:
 
 ## Limits
 
-• Orders, toast buffer, bot command log, and engine state are in-memory. Restart clears simulated orders.
-• Dashboard is loopback only. It is not a public server.
-• Bot input is polling-based. There is a short poll delay between sending a Telegram command and its execution.
-• History replay on seed / reset / symbol change / start-feed can take ~30 s for 200 bars. Live ticks are not blocked by a per-bar-close re-determine.
+- Orders, toast buffer, bot command log, and engine state are in-memory. Restart clears simulated orders.
+- Dashboard is loopback only. It is not a public server. No Heroku, no tunnel, no hosted WebApp.
+- Bot input is polling-based. There is a short poll delay between sending a Telegram command and its execution.
+- History replay on seed / reset / symbol change / start-feed can take ~30 s for 200 bars (see Engine). Live ticks are not blocked by a per-bar-close re-determine.

@@ -4451,6 +4451,145 @@ class AEEA_Engine:
             self._unify(j)
             self._indicator_populate_count += 13
 
+    def _redetermine_from_history_locked(self, trigger: str = "history_seed") -> Dict[str, Any]:
+        """(Re-)determine array + state values from the bars already in
+        ``ohlcv_history`` - WITHOUT fetching anything.
+
+        This is the shared tail of every history path: startup seed,
+        ``/symbol`` change, ``/reset``, ``/start_feed``. It is deliberately
+        separate from the fetch so ``/reset`` can re-determine from the
+        preserved bars instead of re-downloading them (the original
+        ``/reset`` preserved history).
+
+        Steps, in original order:
+        1. Provisional price from the last bar (so ``_force_initialization``
+           can run before the first live tick).
+        2. ``_populate_indicator_matrix_locked`` - all 13 indicator arrays
+           (``iA``/``cA``/``kA``/``lA``), ``iATR``/``iStdDev``,
+           ``iIHKk``/``iIHKt``, Bollinger supply/demand.
+        3. ``_force_initialization`` - ``k``/``l``/``HH``/``LL``/
+           ``Premium``/``Discount``/``Regime``, ``FG=True`` (no-op if the
+           engine is already initialised, so a re-seed never wipes live
+           state).
+        4. ``_project_arc_length`` - arc projection from the determined
+           state.
+        """
+        st = self.state
+        if not self.ohlcv_history:
+            return {"ok": False, "error": "no_history", "bars": 0, "simulated": True}
+        last = self.ohlcv_history[-1]
+        last_close = last.get("close") or Decimal('0.0')
+        if st.price <= Decimal('0.0') and last_close > Decimal('0.0'):
+            st.price = last_close
+        if last_close > Decimal('0.0'):
+            st.Price = last_close
+            st.iPrice = last_close
+            st.open = last.get("open") or last_close
+            st.iH = last.get("high") or last_close
+            st.iL = last.get("low") or last_close
+        if last.get("provider"):
+            st.last_provider = str(last.get("provider"))
+        if last.get("volume") is not None:
+            st.last_volume = last.get("volume")
+        # Anchor the bar clock on the last historical bar, so the first
+        # live tick in the same minute UPDATES that bar instead of
+        # appending a duplicate bar for the same minute.
+        st.t = last.get("timestamp")
+        self._last_price_update = last.get("timestamp")
+        self._populate_indicator_matrix_locked()
+        self._force_initialization()
+        self._project_arc_length(trigger=trigger)
+        return {
+            "ok": True,
+            "bars": len(self.ohlcv_history),
+            "symbol": SYMBOL,
+            "provider": str(st.last_provider or ""),
+            "engine_initialized": bool(st.FG),
+            "indicator_populate_count": int(self._indicator_populate_count),
+            "simulated": True,
+        }
+
+    def seed_history(self, limit: int = 200) -> Dict[str, Any]:
+        """Load the last ``limit`` 1m bars AND determine array/state values
+        from them.
+
+        The original ``start_feed`` loaded 200 bars but only populated the
+        indicator matrix; it never forced initialisation from history, so
+        ``k``/``l``/``HH``/``LL``/``Premium``/``Discount``/``Regime`` stayed
+        at their reset values until the state machine happened to fill
+        them tick by tick. This is the fix: history is not just stored,
+        it is *determined*.
+
+        On a short/failed fetch the previously loaded bars are left
+        untouched and the result reports ``ok: False`` - the engine then
+        falls back to organic first-tick initialisation, exactly as the
+        original did.
+        """
+        with _ENGINE_LOCK:
+            return self._seed_history_locked(limit=limit)
+
+    def _seed_history_locked(self, limit: int = 200) -> Dict[str, Any]:
+        try:
+            limit_i = int(limit or 200)
+        except Exception:
+            limit_i = 200
+        if limit_i < 1:
+            limit_i = 200
+        try:
+            historical = self.feed.get_historical_klines(limit=limit_i)
+        except Exception as e:
+            logger.warning(f"⚠️ Historical data fetch failed: {e}")
+            return {"ok": False, "error": "history_fetch_failed", "detail": str(e), "bars": len(self.ohlcv_history), "simulated": True}
+        if not historical:
+            logger.warning("⚠️ Feed returned no historical bars; engine will initialize organically.")
+            return {"ok": False, "error": "no_history", "bars": len(self.ohlcv_history), "simulated": True}
+        # C-5 gate, same as update_price: only real observations enter
+        # ohlcv_history. A feed row with a zero/placeholder close must not
+        # poison the matrix.
+        clean = []
+        for b in historical:
+            try:
+                c = b.get("close")
+                if isinstance(c, Decimal) and c > Decimal('0.0'):
+                    clean.append(b)
+            except Exception:
+                continue
+        if len(clean) < MIN_HISTORY_WINDOW:
+            logger.info(f"⏳ Feed returned {len(clean)} usable historical bars (need >= {MIN_HISTORY_WINDOW}). Keeping them; engine will initialize organically.")
+            self.ohlcv_history = clean
+            return {"ok": False, "error": "insufficient_history", "bars": len(clean), "need": MIN_HISTORY_WINDOW, "simulated": True}
+        self.ohlcv_history = clean
+        logger.info(f"✅ Loaded {len(clean)} historical bars from feed for {self.feed.active_symbol()} (provider={self.feed.last_provider()})")
+        out = self._redetermine_from_history_locked(trigger="history_seed")
+        out["fetched"] = len(clean)
+        return out
+
+    def start_feed(self) -> Dict[str, Any]:
+        """Original ``AEI_Bot.start_feed``, minus the thread: seed the
+        last 200 bars, determine array/state values from them, then take
+        one live tick.
+
+        In this single-repo rendition the main loop is always running, so
+        ``/start_feed`` is an idempotent re-seed + resume: it also clears
+        the dashboard pause flag so the feed runs again.
+        """
+        try:
+            import dashboard as _dm
+            _dm.PAUSED["paused"] = False
+        except Exception:
+            pass
+        try:
+            self._consecutive_zero_prices = 0
+        except Exception:
+            pass
+        out = self.seed_history(limit=200)
+        try:
+            self.update_price_from_feed()
+        except Exception:
+            logger.exception("update_price_from_feed crashed during start_feed")
+        out["feed_running"] = True
+        return out
+
     def _force_initialization(self) -> None:
         st = self.state
         if st.FG:
@@ -4825,6 +4964,18 @@ class AEEA_Engine:
             })
             if len(self.ohlcv_history) > 200:
                 self.ohlcv_history = self.ohlcv_history[-200:]
+            # FIX (200-bar determination): re-determine the full indicator
+            # matrix from the new tail of history on EVERY bar close, so
+            # iA/cA/kA/lA, iATR/iStdDev, iIHKk/iIHKt stay determined by
+            # history. The original only populated once at start_feed and
+            # otherwise relied on the per-tick _normalize calls inside the
+            # state machine, which leave most columns stale.
+            if len(self.ohlcv_history) >= MIN_HISTORY_WINDOW:
+                try:
+                    with _ENGINE_LOCK:
+                        self._populate_indicator_matrix_locked()
+                except Exception:
+                    logger.exception("bar-close re-populate failed")
             logger.info(f"📊 BAR CLOSE #{self.state.bar_close_count} at {timestamp.isoformat()} close={price_data.close} volume={price_data.volume} provider={provider} (ohlcv={len(self.ohlcv_history)})")
         else:
             self._bar_open = False
@@ -5247,14 +5398,17 @@ class AEEA_Engine:
             self.state.on_stand_runs = prev_on_stand
             self.state.signal_history = prev_signals
             self.state.last_inbound_message_id = prev_inbound
-            historical = self.feed.get_historical_klines(limit=200)
-            if historical:
-                self.ohlcv_history = historical
-                self._populate_indicator_matrix_locked()
-                self._force_initialization()
+            # FIX (200-bar determination): seed via the shared history
+            # path, so a symbol change determines array + state values
+            # from the new symbol's 200 bars, not just stores them.
+            seed = self._seed_history_locked(limit=200)
+            if not seed.get("ok"):
+                logger.warning(f"⚠️ Symbol change history seed incomplete for {yahoo_symbol}: {seed.get('error')} (bars={seed.get('bars')}). Engine will initialize organically.")
             self._project_arc_length(trigger="symbol_change")
             logger.info(f"📈 Symbol changed to {yahoo_symbol} (provider={self.feed.last_provider()})")
-            return {"ok": True, "symbol": yahoo_symbol, "provider": self.feed.last_provider()}
+            return {"ok": True, "symbol": yahoo_symbol, "provider": self.feed.last_provider(),
+                    "bars": seed.get("bars", 0), "history_seeded": bool(seed.get("ok")),
+                    "engine_initialized": bool(seed.get("engine_initialized", self.state.FG))}
         except Exception as e:
             logger.exception("change_symbol failed")
             return {"error": "change_symbol_exception", "detail": str(e), "symbol": new_symbol}
@@ -5459,6 +5613,75 @@ def _parse_decimal(v: Any, default: str = "0") -> Decimal:
     except Exception:
         return Decimal(str(default))
 
+def _bot_welcome_text(eng: Any = None) -> str:
+    """Full welcome / help text - the original ``AEI_Bot.start()`` message,
+    updated for the single-repo command set.
+
+    ``/help`` and ``/start`` both return this. It is built from the live
+    engine when one is available, and still lists every command when the
+    engine has not started yet, so ``/help`` never answers "engine not
+    started" (that was one of the ways ``/help`` looked unresponsive).
+    """
+    feed_status = "✅ Active"
+    try:
+        import dashboard as _dm
+        if bool(getattr(_dm, "PAUSED", {}).get("paused", False)):
+            feed_status = "⏸️ Paused"
+    except Exception:
+        pass
+    engine_status = "𝒜₄ Waiting for data"
+    bar_closes = 0
+    signals = 0
+    provider = "—"
+    volume = "0"
+    if eng is not None:
+        try:
+            st = eng.state
+            engine_status = "𝒜₃ Initialized" if st.FG else "𝒜₄ Waiting for data"
+            bar_closes = int(st.bar_close_count)
+            signals = len(st.signal_history)
+            provider = str(st.last_provider or "—")
+            volume = str(st.last_volume)
+        except Exception:
+            pass
+    return (
+        "🔷 *ÆEA Quantum-Financial Topology Bot*\n"
+        "Welcome to @UpscaleTradeBot. This bot implements the Non-Hermitian\n"
+        "Stochastic Geometry of Supply-Demand Imbalance.\n\n"
+        "📊 *Available Commands:*\n"
+        "`/start` / `/help` - Show this message\n"
+        "`/status` - Current market state & regime\n"
+        "`/regime` - Detailed regime classification\n"
+        "`/signal` - Current trading signal\n"
+        "`/indicators` - 13D Hilbert Space projection\n"
+        "`/fvg` - Fair Value Gap tracking\n"
+        "`/chart` - Recent signals summary\n"
+        "`/projection` - Arc-length future price projection\n"
+        "`/diagnostics` - Full engine diagnostic snapshot\n"
+        "`/reset` - Reset topological branch (history preserved)\n"
+        "`/start_feed` - Re-seed 200 bars + resume feed\n"
+        "`/stop_feed` - Pause the feed\n"
+        "`/symbol <PAIR>` - Change trading symbol\n"
+        "`/pause` - Pause the feed\n"
+        "`/resume` - Resume the feed\n"
+        "`/orders` - List open simulated orders\n"
+        "`/order BUY|SELL [lot] [sl] [tp]` - Place simulated order\n"
+        "`/close <ticket|all>` - Close simulated order(s)\n"
+        "`/settings` - Show settings\n"
+        "`/test_push` - Send a test push\n"
+        "`/info` - Ticker information\n"
+        "`/probe` - Feed diagnostics\n"
+        "`/webapp` - Dashboard / Mini App link\n"
+        "`/whoami` - Show your Telegram ids + bound chat\n\n"
+        f"*Current Symbol:* `{SYMBOL}`\n"
+        f"🔄 *Feed Status:* {feed_status}\n"
+        f"🧠 *Engine Status:* {engine_status}\n"
+        f"📊 *Bar Closes:* {bar_closes}  |  *Signals:* {signals}\n"
+        f"📡 *Provider:* `{provider}`  |  *Volume:* `{volume}`\n"
+        "💎 Natalia Tanyatia"
+    )
+
+
 def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, source: str = "dashboard", engine: Any = None) -> Dict[str, Any]:
     """Shared control handler. Dashboard and Telegram both go through here."""
     params = dict(params or {})
@@ -5486,8 +5709,24 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
         except Exception:
             pass
         return {"ok": True, "paused": False, "simulated": True}
-    if action in ("help", "/help"):
-        return {"ok": True, "help": "/help /status /symbol SYM /pause /resume /projection /orders /order BUY|SELL [lot] [sl] [tp] /close <ticket|all> /settings /test_push - all SIMULATED", "simulated": True}
+    if action in ("help", "/help", "start", "/start"):
+        # FIX (bot unresponsive): /help and /start return the full original
+        # welcome text, and they work even when the engine has not started
+        # yet. The old one-line help string is gone.
+        return {"ok": True, "help": _bot_welcome_text(eng), "simulated": True}
+    if action == "whoami":
+        # Original /whoami, adapted: the single-repo gate is the BOUND
+        # CHAT, not a user allowlist. chat_id/user_id arrive in params
+        # when the call came from the bot relay; the dashboard passes
+        # neither, so it reports the bound chat.
+        bound = _bot_bound_chat_id()
+        chat_id = params.get("_chat_id") if params.get("_chat_id") is not None else bound
+        user_id = params.get("_user_id")
+        return {"ok": True, "whoami": True, "chat_id": str(chat_id) if chat_id is not None else "",
+                "user_id": str(user_id) if user_id is not None else "",
+                "bound_chat_id": bound,
+                "is_bound_chat": bool(bound) and str(chat_id).strip() == bound,
+                "gate": "bound_chat_only", "simulated": True}
     if action == "status":
         if eng is None:
             return {"ok": True, "simulated": True, "engine": "not_started"}
@@ -5528,7 +5767,17 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
         if action == "symbol":
             sym = str(params.get("symbol") or params.get("sym") or "").strip().upper()
             if not sym:
-                return {"error": "symbol_required", "simulated": True}
+                # Original /symbol with no argument: show current symbol,
+                # usage, examples, and the first supported symbols - NOT
+                # an error. The old "symbol_required" error is what made
+                # a bare /symbol look unresponsive.
+                supported = list(SYMBOL_MAP.keys())[:10]
+                return {"ok": True, "symbol": SYMBOL, "current": SYMBOL, "no_arg": True,
+                        "price": str(getattr(eng.state, "price", "")),
+                        "provider": str(getattr(eng.state, "last_provider", "")),
+                        "bars": len(getattr(eng, "ohlcv_history", [])),
+                        "supported": supported, "supported_count": len(SYMBOL_MAP),
+                        "simulated": True}
             out = eng.change_symbol(sym)
             if isinstance(out, dict):
                 out["simulated"] = True
@@ -5569,6 +5818,142 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
             return {"ok": True, "orders": eng.list_orders(), "simulated": True}
         if action == "settings":
             return {"ok": True, "settings": eng.get_settings(), "simulated": True}
+        if action == "regime":
+            # Original /regime.
+            st = eng.state
+            ss = eng.get_signal_status()
+            idx = st.Z - (st.y + 1)
+            def _at(arr, i):
+                try:
+                    return str(arr[i]) if 0 <= i < len(arr) else "0"
+                except Exception:
+                    return "0"
+            return {"ok": True, "regime": ss.get("regime"), "premium": _at(st.Premium, idx),
+                    "discount": _at(st.Discount, idx), "hh": _at(st.HH, idx), "ll": _at(st.LL, idx),
+                    "m_count": ss.get("m_count"), "n_count": ss.get("n_count"),
+                    "condition_met": ss.get("condition_met"), "simulated": True}
+        if action == "signal":
+            # Original /signal.
+            ss = eng.get_signal_status()
+            return {"ok": True, "signal": ss.get("signal"), "price": ss.get("price"),
+                    "m_count": ss.get("m_count"), "n_count": ss.get("n_count"),
+                    "m_at_h": ss.get("m_at_h"), "n_at_h": ss.get("n_at_h"), "h_bar": ss.get("h_bar"),
+                    "condition_met": ss.get("condition_met"), "KC": ss.get("KC"),
+                    "prime": ss.get("prime"), "dime": ss.get("dime"), "tick": ss.get("tick"),
+                    "trailing_stop_active": ss.get("trailing_stop_active"),
+                    "last_kronecker_bar": ss.get("last_kronecker_bar"), "simulated": True}
+        if action == "indicators":
+            # Original /indicators: the 13D Hilbert-space projection at the
+            # current Z column of iA.
+            st = eng.state
+            idx = st.Z - (st.y + 1)
+            values = []
+            for i in range(13):
+                try:
+                    row = st.iA[i]
+                    values.append(float(row[idx]) if 0 <= idx < len(row) else 50.0)
+                except Exception:
+                    values.append(50.0)
+            return {"ok": True, "values": values, "names": list(INDICATOR_NAMES_CS),
+                    "iATR": float(st.iATR), "iStdDev": float(st.iStdDev),
+                    "iIHKk": float(st.iIHKk), "iIHKt": float(st.iIHKt), "simulated": True}
+        if action == "fvg":
+            # Original /fvg: engine anchors + manual dashboard FVG lines.
+            st = eng.state
+            idx = st.Z - (st.y + 1)
+            def _at2(arr, i):
+                try:
+                    return str(arr[i]) if 0 <= i < len(arr) else "0"
+                except Exception:
+                    return "0"
+            manual = []
+            try:
+                import dashboard as _dm
+                manual = list(getattr(_dm, "MANUAL_FVG", []) or [])
+            except Exception:
+                manual = []
+            return {"ok": True, "fvg_count": int(st.FVG) + 1, "price": str(st.price),
+                    "last_fvg": str(st.bL or ""), "premium": _at2(st.Premium, idx),
+                    "discount": _at2(st.Discount, idx), "hh": _at2(st.HH, idx), "ll": _at2(st.LL, idx),
+                    "manual": manual, "simulated": True}
+        if action == "chart":
+            # Original /chart: recent signals summary + counts.
+            st = eng.state
+            recent = list(getattr(st, "signal_history", []) or [])[-5:]
+            return {"ok": True, "recent": recent, "symbol": SYMBOL,
+                    "bar_close_count": int(st.bar_close_count),
+                    "ohlcv_count": len(getattr(eng, "ohlcv_history", [])),
+                    "signal_count": len(getattr(st, "signal_history", [])),
+                    "last_signal_at": st.last_signal_at, "simulated": True}
+        if action == "diagnostics":
+            # Original /diagnostics: full signal-status snapshot.
+            ss = eng.get_signal_status()
+            ss["simulated"] = True
+            ss["ok"] = True
+            return ss
+        if action == "reset":
+            # Original /reset: OnReInit + re-determine from the PRESERVED
+            # history bars (no re-download), then re-project.
+            prev_on_track = eng.state.on_track_runs
+            prev_on_stand = eng.state.on_stand_runs
+            prev_signals = len(eng.state.signal_history)
+            prev_m = eng.state.authoritative_m
+            prev_n = eng.state.authoritative_n
+            eng.OnReInit()
+            redet = eng._redetermine_from_history_locked(trigger="reset")
+            return {"ok": True, "reset": True, "bars": redet.get("bars", 0),
+                    "engine_initialized": bool(eng.state.FG),
+                    "tick": int(eng.state.tick), "on_track_runs": prev_on_track,
+                    "on_stand_runs": prev_on_stand, "signal_count": prev_signals,
+                    "prev_m": prev_m, "prev_n": prev_n, "simulated": True}
+        if action == "start_feed":
+            # Original /start_feed, single-repo form: seed 200 bars,
+            # determine array/state values, take one live tick, resume.
+            out = eng.start_feed()
+            out["simulated"] = True
+            return out
+        if action == "stop_feed":
+            # Original /stop_feed: pause the feed loop. The main loop
+            # honours dashboard.PAUSED, so this is the same flag /pause
+            # sets (kept as its own action for original parity).
+            try:
+                import dashboard as _dm2
+                _dm2.PAUSED["paused"] = True
+            except Exception:
+                pass
+            return {"ok": True, "feed_running": False, "paused": True, "simulated": True}
+        if action == "probe":
+            # Original /probe, single-repo form: FeedClient.probe() has
+            # no relay fields (there is no relay any more), so report the
+            # direct-feed probe as-is.
+            try:
+                info = eng.feed.probe()
+            except Exception as e:
+                info = {"error": str(e)}
+            info = dict(info or {})
+            info["ok"] = True
+            info["simulated"] = True
+            return info
+        if action == "info":
+            # Original /info.
+            try:
+                info = eng.feed.get_info()
+            except Exception:
+                info = {"name": SYMBOL}
+            return {"ok": True, "symbol": SYMBOL, "name": info.get("name", SYMBOL),
+                    "currency": info.get("currency", "USD"),
+                    "provider": str(getattr(eng.state, "last_provider", "") or ""),
+                    "volume": str(getattr(eng.state, "last_volume", "0")),
+                    "price": str(getattr(eng.state, "price", "")), "simulated": True}
+        if action in ("webapp", "webgui", "mini"):
+            # Original /webapp /webgui: in the single-repo rendition the
+            # dashboard IS the Mini App / web GUI. There is no tunnel, so
+            # report the loopback + Cloud Shell preview forms.
+            port = str(os.getenv("DASHBOARD_PORT", "8080"))
+            return {"ok": True, "dashboard_port": port,
+                    "local_url": f"http://127.0.0.1:{port}/",
+                    "preview_hint": f"Cloud Shell: Web Preview -> Preview on port {port}",
+                    "simulated": True}
         if action in ("apply_settings", "apply-settings", "set_settings"):
             raw = {k: v for k, v in params.items() if k not in ("action", "token", "source")}
             # Map dashboard-friendly keys to engine keys
@@ -5590,6 +5975,16 @@ def _bot_format_result(action: str, out: Dict[str, Any]) -> str:
     if not isinstance(out, dict):
         return f"SIMULATED: {out}"
     if out.get("error"):
+        if action == "symbol":
+            # Original /symbol failure text, with the cryptic feed error
+            # translated: a failed price check usually means the feed is
+            # down, not that the symbol is wrong.
+            err = out.get("error") or ""
+            detail = out.get("detail") or ""
+            if err == "no_price_for_symbol":
+                return ("❌ No live price for that symbol right now - the feed is "
+                        "unreachable or the symbol is unknown. Check /probe, then try again.")
+            return f"❌ Error: {detail or err}"
         return f"SIMULATED - error: {out.get('error')} ({out.get('detail','')})"
     if action == "status":
         ss = out.get("signal_status") or {}
@@ -5615,8 +6010,178 @@ def _bot_format_result(action: str, out: Dict[str, Any]) -> str:
         path = out.get("path") or []
         end = path[-1].get("price") if path else "-"
         return f"🔮 *Projection - SIMULATED*\n*Kind:* {meta.get('kind','-')} *Horizon:* {meta.get('horizon','-')}\n*Price now:* `{out.get('current_price')}`\n*Path end:* `{end}`\n*Trigger:* {out.get('trigger')}"
-    if action == "help":
+    if action in ("help", "start"):
         return out.get("help", "Send /help")
+    if action == "symbol":
+        if out.get("no_arg"):
+            # Original bare-/symbol reply.
+            supported = ", ".join(str(s) for s in (out.get("supported") or []))
+            return (f"📈 *Current Symbol:* `{out.get('current')}`\n"
+                    "Use `/symbol <PAIR>` to change.\n"
+                    "Example: `/symbol GRAM-USD` or `/symbol TONUSDT` or `/symbol AAPL`\n\n"
+                    f"*Supported Symbols:*\n{supported}\n(and {out.get('supported_count', 0) - len(out.get('supported') or [])} more)")
+        # Original successful-change reply, plus the seeded-bar count.
+        return (f"✅ *Symbol changed*\n"
+                f"📈 *New Symbol:* `{out.get('symbol')}`\n"
+                f"🛰️ *Provider:* `{out.get('provider') or '—'}`\n"
+                f"📊 *History seeded:* {out.get('bars', 0)} bars"
+                f" ({'determined' if out.get('history_seeded') else 'organic fallback'})\n"
+                f"🧠 *Engine reinitialized*\n"
+                f"🌌 *𝒫_arc seeded for the new symbol*")
+    if action == "pause":
+        return "⏸️ *Feed paused - SIMULATED*\nThe main loop will skip feed iterations until /resume."
+    if action in ("resume",):
+        return "▶️ *Feed resumed - SIMULATED*\nThe main loop is polling the feed again."
+    if action == "stop_feed":
+        return "⏹️ *Price feed stopped*\nSend /start_feed or /resume to start it again."
+    if action == "test_push":
+        return f"📣 *Test push - SIMULATED*\n{out.get('detail', 'test push queued')}"
+    if action == "regime":
+        return ("📊 *ℛ_regime Classification*\n"
+                f"🔹 *Current ℛ_regime:* {out.get('regime')}\n"
+                f"🔹 *Π^(>θ):* {out.get('premium')}\n"
+                f"🔸 *Π^(<θ):* {out.get('discount')}\n"
+                f"📈 *HH:* {out.get('hh')}\n"
+                f"📉 *LL:* {out.get('ll')}\n"
+                f"🟢 *Local m:* {out.get('m_count')}\n"
+                f"🔴 *Local n:* {out.get('n_count')}\n"
+                f"⚖️ *Imbalance Condition:* {'✅ 𝒜₃' if out.get('condition_met') else '⏳ 𝒜₄'}")
+    if action == "signal":
+        price = out.get("price") or 0
+        signal = out.get("signal") or 0
+        try:
+            if float(signal) == 0:
+                direction, confidence = "⊙", "N/A"
+            elif float(price) > float(signal):
+                direction = "↟"
+                confidence = f"{((float(price) - float(signal)) / float(signal) * 100):.2f}%" if float(signal) else "0%"
+            else:
+                direction = "↡"
+                confidence = f"{((float(signal) - float(price)) / float(signal) * 100):.2f}%" if float(signal) else "0%"
+        except Exception:
+            direction, confidence = "⊙", "N/A"
+        return ("🎯 *Trading Signal*\n"
+                f"📊 *𝒮_Direction:* {direction}\n"
+                f"📈 *Confidence:* {confidence}\n"
+                f"🎯 *𝒮_Signal_Level:* {signal}\n"
+                f"💰 *Current Price:* {price}\n"
+                f"⚖️ *Imbalance @ h={out.get('h_bar')}:* m={out.get('m_at_h')}, n={out.get('n_at_h')}\n"
+                f"⚖️ *Local m/n:* {out.get('m_count')}/{out.get('n_count')}\n"
+                f"✅ *δ(m-n-2)=1:* {'✅ 𝒜₃' if out.get('condition_met') else '❌ 𝒜₄'}\n"
+                f"🔀 *𝒦 State:* {out.get('KC')}\n"
+                f"🔢 *π:* {out.get('prime')}  |  *δ_dime:* {out.get('dime')}\n"
+                f"🔄 *Tick Count:* {out.get('tick')}\n"
+                f"📈 *𝒯_trail:* {out.get('trailing_stop_active')}\n"
+                f"🎯 *Last δ_bar:* {out.get('last_kronecker_bar')}")
+    if action == "indicators":
+        lines = ["📊 *13D ℋ_Projection*\n"]
+        names = out.get("names") or []
+        values = out.get("values") or []
+        for i, name in enumerate(names):
+            val = float(values[i]) if i < len(values) else 50.0
+            bar_len = min(max(int(val) // 10, 0), 10)
+            bar = "█" * bar_len + "░" * (10 - bar_len)
+            lines.append(f"`{name:8}` {val:6.1f} ({bar})")
+        lines.append(f"\n*iATR:* {out.get('iATR')}  *iStdDev:* {out.get('iStdDev')}")
+        lines.append(f"*iIHKk:* {out.get('iIHKk')}  *iIHKt:* {out.get('iIHKt')}")
+        return "\n".join(lines)
+    if action == "fvg":
+        lines = ["📐 *Fair Value Gap Tracking*",
+                 f"📊 *ℱ_VG Count:* {out.get('fvg_count')}",
+                 f"💰 *Current Price:* {out.get('price')}",
+                 f"📉 *Last ℱ_VG:* {out.get('last_fvg') or '—'}\n",
+                 "*Topological Anchors:*",
+                 f"  🔷 *Π^(>θ):* {out.get('premium')}",
+                 f"  🔶 *Π^(<θ):* {out.get('discount')}",
+                 f"  📈 *HH:* {out.get('hh')}",
+                 f"  📉 *LL:* {out.get('ll')}"]
+        manual = out.get("manual") or []
+        if manual:
+            lines.append("\n📐 *Manual ℱ_VG (dashboard):*")
+            for f in manual[-8:]:
+                mark = "▲" if str(f.get("type")) == "top" else "▼"
+                lines.append(f"  {mark} {f.get('price')} idx={f.get('idx')}")
+        return "\n".join(lines)
+    if action == "chart":
+        lines = ["📊 *Recent Signals*\n"]
+        recent = out.get("recent") or []
+        if recent:
+            for sig in recent:
+                arrow = "↟" if sig.get("type") == "BUY" else ("↡" if sig.get("type") == "SELL" else "⊙")
+                lines.append(f"{arrow} {sig.get('type')} @ {sig.get('price')} ({sig.get('regime')})")
+        else:
+            lines.append("No signals yet.")
+        lines.append(f"\n📈 *Symbol:* {out.get('symbol')}")
+        lines.append(f"📊 *Bar Closes:* {out.get('bar_close_count')}")
+        lines.append(f"📈 *OHLCV Bars:* {out.get('ohlcv_count')}")
+        lines.append(f"🎯 *Total Signals Recorded:* {out.get('signal_count')}")
+        lines.append(f"🕐 *Last Signal:* {out.get('last_signal_at') or 'never'}")
+        return "\n".join(lines)
+    if action == "diagnostics":
+        return ("🔬 *Engine Diagnostics*\n"
+                f"🔄 *Tick:* {out.get('tick')}\n"
+                f"🧮 *Indicator Populates:* {out.get('indicator_populate_count')}\n"
+                f"📡 *Signal Fires:* {out.get('imbalance_fire_count')}\n"
+                f"📊 *Bar Closes:* {out.get('bar_close_count')}\n"
+                f"📈 *OHLCV History:* {out.get('ohlcv_count')}\n"
+                f"🎯 *Signal History:* {out.get('signal_count')}\n"
+                f"⚖️ *Local m / n:* {out.get('m_count')} / {out.get('n_count')}\n"
+                f"⚖️ *m / n (@h={out.get('h_bar')}):* {out.get('m_at_h')} / {out.get('n_at_h')}\n"
+                f"🎯 *Signal:* {out.get('signal')}\n"
+                f"📊 *ℛ_regime:* {out.get('regime')}\n"
+                f"🧠 *Engine initialised:* {out.get('engine_initialized')}")
+    if action == "reset":
+        return ("🔄 *Topological Branch Reset*\n"
+                "The Hilbert space projection has been re-anchored to the current\n"
+                "topological branch with historical preservation.\n\n"
+                f"• 📊 *History re-determined:* {out.get('bars', 0)} bars\n"
+                f"• 🧠 *Engine initialised:* {out.get('engine_initialized')}\n"
+                f"• 🔄 Tick count preserved: {out.get('tick')}\n"
+                f"• 📈 𝒯_track runs preserved: {out.get('on_track_runs')}\n"
+                f"• 📉 𝒯_stand runs preserved: {out.get('on_stand_runs')}\n"
+                f"• 🎯 Signal history preserved: {out.get('signal_count')}\n"
+                f"• ⚖️ Authoritative m/n reset to 0/0 (was {out.get('prev_m')}/{out.get('prev_n')})")
+    if action == "start_feed":
+        return (f"✅ *Price feed started*\n"
+                f"📈 *Symbol:* {SYMBOL}\n"
+                f"📊 *Historical Data:* {out.get('bars', 0)} bars loaded"
+                f" ({'determined' if out.get('ok') else 'organic fallback'})\n"
+                f"🛰️ *Provider:* `{out.get('provider') or '—'}`\n"
+                f"🧠 *Initialization:* {'𝒜₃ Initialized' if out.get('engine_initialized') else '𝒜₄ Waiting for data'}\n"
+                f"📈 *Indicator Passes:* {out.get('indicator_populate_count')}\n"
+                f"🔮 *Status:* Monitoring for signals...")
+    if action == "probe":
+        return ("🔬 *Feed Probe*\n"
+                f"*Status:* {'✅ OK' if not out.get('empty') else '❌ EMPTY'}\n"
+                f"*Primary symbol:* `{out.get('primary_symbol')}`\n"
+                f"*Active symbol:* `{out.get('active_symbol')}`\n"
+                f"*Provider:* `{out.get('provider') or '—'}`\n"
+                f"*Last 𝒱:* `{out.get('last_volume') or '0'}`\n"
+                f"*Failure count:* {out.get('failure_count')}")
+    if action == "info":
+        return ("📊 *Ticker Information*\n"
+                f"📈 *Symbol:* {out.get('symbol')}\n"
+                f"📛 *Name:* {out.get('name', 'Unknown')}\n"
+                f"💵 *Currency:* {out.get('currency', 'USD')}\n"
+                f"💰 *Price:* {out.get('price')}\n"
+                f"🛰️ *Provider:* `{out.get('provider') or '—'}`\n"
+                f"📦 *Last 𝒱:* `{out.get('volume')}`")
+    if action in ("webapp", "webgui", "mini"):
+        return ("🌐 *ÆEA Dashboard / Mini App*\n"
+                f"*Local URL:* `{out.get('local_url')}`\n"
+                f"*{out.get('preview_hint')}*\n"
+                "The dashboard is the Mini App: symbol picker, FVG drawing, "
+                "projection, controls, and toasts live there.")
+    if action == "whoami":
+        return ("🪪 *Identity*\n"
+                f"*chat_id:* `{out.get('chat_id') or '—'}`\n"
+                f"*user_id:* `{out.get('user_id') or '—'}`\n"
+                f"*Bound chat:* `{out.get('bound_chat_id') or '—'}`\n"
+                f"*Gate:* {out.get('gate')} - "
+                f"{'✅ this chat is the bound chat' if out.get('is_bound_chat') else '❌ this chat is NOT the bound chat - the bot will not answer here'}\n"
+                "If the bot seems unresponsive, send /help from the bound chat.")
+    if action in ("apply_settings", "apply-settings", "set_settings"):
+        return f"⚙️ *Settings applied - SIMULATED*\n```\n{json.dumps(out, default=str, indent=2)[:1200]}\n```"
     # Generic JSON fallback, truncated for Telegram
     return "SIMULATED: " + json.dumps(out, default=str)[:1500]
 
@@ -5642,13 +6207,18 @@ def _bot_handle_text(text: str, chat_id: Any, user_id: Any, engine: Any = None, 
     parts = raw.split()
     cmd = parts[0].split("@")[0].lower().lstrip("/")
     args = parts[1:]
-    if cmd == "help":
+    if cmd in ("help", "start"):
         return _execute_control("help", {}, source=source, engine=engine)
+    if cmd == "whoami":
+        # Thread the inbound ids through so /whoami can report them.
+        return _execute_control("whoami", {"_chat_id": chat_id, "_user_id": user_id}, source=source, engine=engine)
     if cmd == "status":
         return _execute_control("status", {}, source=source, engine=engine)
     if cmd == "symbol":
         return _execute_control("symbol", {"symbol": args[0] if args else ""}, source=source, engine=engine)
-    if cmd in ("pause", "resume", "projection", "orders", "settings", "test_push", "test-push"):
+    if cmd in ("pause", "resume", "projection", "orders", "settings", "test_push", "test-push",
+              "regime", "signal", "indicators", "fvg", "chart", "diagnostics", "reset",
+              "start_feed", "stop_feed", "probe", "info", "webapp", "webgui", "mini"):
         return _execute_control(cmd.replace("-", "_"), {}, source=source, engine=engine)
     if cmd == "order":
         # /order BUY|SELL [lot] [sl] [tp]
@@ -5701,24 +6271,32 @@ def _bot_handle_update(update: Dict[str, Any], engine: Any = None) -> None:
             _bot_log("bot_webapp", payload)
             out = _bot_handle_text(payload, chat_id, (msg.get("from") or {}).get("id"), engine=engine, source="bot_webapp")
             # If web_app_data was a plain command JSON, out already ran; reply with formatted result
-            action = "status"
+            action = "help"
             try:
-                parsed = json.loads(payload) if payload.strip().startswith("{") else {}
-                action = str(parsed.get("action", "status"))
+                if payload.strip().startswith("{"):
+                    parsed = json.loads(payload)
+                    action = str(parsed.get("action", "help"))
+                elif payload.strip().startswith("/"):
+                    action = payload.strip().split()[0].split("@")[0].lower().lstrip("/")
             except Exception:
-                action = "status"
+                action = "help"
             _send_via_bot_api(_bot_format_result(action, out))
             return
         text = msg.get("text") or msg.get("caption") or ""
         if not text:
             return
         out = _bot_handle_text(str(text), chat_id, (msg.get("from") or {}).get("id"), engine=engine, source="bot")
-        cmd = text.strip().split()[0].split("@")[0].lower().lstrip("/") if text.strip().startswith("/") else "status"
-        if text.strip().startswith("{"):
+        # FIX: plain (non-command) text is a help hint, not a status report.
+        # The old code formatted it with the "status" formatter, which
+        # produced a half-empty status block instead of the help hint.
+        cmd = "help"
+        if text.strip().startswith("/"):
+            cmd = text.strip().split()[0].split("@")[0].lower().lstrip("/")
+        elif text.strip().startswith("{"):
             try:
-                cmd = str(json.loads(text).get("action", "status"))
+                cmd = str(json.loads(text).get("action", "help"))
             except Exception:
-                cmd = "status"
+                cmd = "help"
         _send_via_bot_api(_bot_format_result(cmd, out))
     except Exception:
         logger.exception("bot update handling failed")
@@ -5918,9 +6496,26 @@ def main():
     _ensure_push_worker()
     _ensure_bot_polling(engine)
 
+    # FIX (200-bar determination): seed the last 200 bars and DETERMINE
+    # array + state values from them before the first feed iteration, so
+    # /status, /regime, /signal, /indicators and the dashboard do not start
+    # from zeroed arrays. A failed/short fetch is non-fatal: the engine
+    # falls back to organic first-tick initialisation.
+    _seed = {"ok": False, "bars": 0}
+    try:
+        _seed = engine.start_feed()
+        logger.info(f"Startup history seed: ok={_seed.get('ok')} bars={_seed.get('bars')} "
+                    f"engine_initialized={_seed.get('engine_initialized')} provider={_seed.get('provider')}")
+    except Exception:
+        logger.exception("Startup history seed failed; continuing with organic initialisation")
+
     _send_via_bot_api(
-        f"\U0001f7e2 *AE EA push-only started*\n*Symbol:* `{SYMBOL}`\n*Interval:* {UPDATE_INTERVAL}s\n"
-        "Commands ARE read via getUpdates polling. This process sends and receives via the bot relay. Execution is SIMULATED."
+        f"\U0001f7e2 *AE EA started*\n*Symbol:* `{SYMBOL}`\n*Interval:* {UPDATE_INTERVAL}s\n"
+        f"*History:* {_seed.get('bars', 0)} bars"
+        f" ({'determined' if _seed.get('ok') else 'organic fallback'})\n"
+        f"*Bound chat:* `{chat}` - send /help from THIS chat. "
+        "Messages from any other chat are ignored by design.\n"
+        "Commands are read via getUpdates polling. Execution is SIMULATED."
     )
     iteration = 0
     try:

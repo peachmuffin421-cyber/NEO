@@ -155,7 +155,16 @@ def _state():
         pass
     recent = []
     try:
-        recent = [{"kind": "signal", "tick": getattr(x, "tick", None), "price": str(getattr(x, "price", "")), "type": str(getattr(x, "type", ""))} for x in list(getattr(st, "signal_history", []))[-20:]]
+        # FIX: signal_history records are dicts, not objects. getattr(x, ...)
+        # returned None for every field, so the dashboard showed 20 blank
+        # signals. Read dicts with .get(), objects with getattr().
+        def _sig(x):
+            if isinstance(x, dict):
+                return {"kind": "signal", "tick": x.get("tick"), "price": str(x.get("price", "")),
+                        "type": str(x.get("type", "")), "regime": str(x.get("regime", ""))}
+            return {"kind": "signal", "tick": getattr(x, "tick", None),
+                    "price": str(getattr(x, "price", "")), "type": str(getattr(x, "type", ""))}
+        recent = [_sig(x) for x in list(getattr(st, "signal_history", []))[-20:]]
     except Exception:
         pass
     for t in _toast_list()[-20:]:
@@ -295,25 +304,39 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}td,th{bo
 <div class=panel><h3>Controls</h3>
 <div class=row><label>Control token</label><input id=token type=password placeholder="DASHBOARD_TOKEN"><span class=small>Required when controls are enabled.</span></div>
 <div class=row><label>Symbol</label><select id=symSelect></select><input id=symCustom placeholder="or type e.g. SOL-USD"><button onclick="changeSymbol()">Switch symbol</button></div>
-<div class=row><button onclick="ctl('pause')">Pause feed</button><button onclick="ctl('resume')">Resume feed</button><button onclick="ctl('projection')">Refresh projection</button><button onclick="ctl('test_push')">Send test push</button><button onclick="ctl('status')">Status</button><button onclick="ctl('settings')">Settings</button></div>
+<div class=row><button onclick="ctl('pause')">Pause feed</button><button onclick="ctl('resume')">Resume feed</button><button onclick="ctl('start_feed')">Seed 200-bar history</button><button onclick="ctl('projection')">Refresh projection</button><button onclick="ctl('test_push')">Send test push</button><button onclick="ctl('status')">Status</button><button onclick="ctl('settings')">Settings</button></div>
 <div id=ctlResult class=small></div></div>
 <div id=modalSymbol class=modal><div class=modalBox><h3>Symbol picker</h3><input id=symSearch placeholder="Search symbol..." oninput="renderSymbols()"><div id=symList></div><button onclick="closeModal('modalSymbol')">Close</button></div></div>
 <div id=modalTF class=modal><div class=modalBox><h3>Timeframe</h3><div id=tfList></div><button onclick="closeModal('modalTF')">Close</button></div></div>
 <div id=modalInd class=modal><div class=modalBox><h3>Add indicator subpanel</h3><div id=indList></div><button onclick="closeModal('modalInd')">Close</button></div></div>
 <div id=modalSettings class=modal><div class=modalBox><h3>Settings - SIMULATED</h3><div id=settingsForm></div><div class=row><button class=primary onclick="saveSettings()">Save</button><button onclick="closeModal('modalSettings')">Cancel</button></div></div></div>
-<div id=modalHelp class=modal><div class=modalBox><h3>Help - bot commands (all SIMULATED)</h3><pre>/help
+<div id=modalHelp class=modal><div class=modalBox><h3>Help - bot commands (all SIMULATED)</h3><pre>/help  /start
 /status
+/regime
+/signal
+/indicators
+/fvg
+/chart
+/projection
+/diagnostics
+/reset
+/start_feed
+/stop_feed
 /symbol SYM            e.g. /symbol ETH-USD
 /pause
 /resume
-/projection
 /orders
 /order BUY|SELL [lot] [sl] [tp]   e.g. /order BUY 0.01 90 110
 /close &lt;ticket|all&gt;
 /settings
 /test_push
+/info
+/probe
+/webapp
+/whoami
 JSON relay: {"action":"symbol","symbol":"ETH-USD"}
 JSON relay: {"action":"order","side":"BUY","lot":"0.01","sl":"90","tp":"110"}
+Only the bound chat (TELEGRAM_CHAT_ID) is answered.
 </pre><button onclick="closeModal('modalHelp')">Close</button></div></div>
 <script>
 let S=null, TF=1, chartType='CANDLES', view='chart', showBB=false, showVol=true, showArc=true, subPanels=[];
@@ -506,6 +529,16 @@ class _H(BaseHTTPRequestHandler):
             if path == "/settings":
                 self._send_json(200, _do_control("settings", {})); return
             if path == "/projection":
+                # FIX: GET is read-only. It must not force a recompute of
+                # the projection - that is POST /projection/refresh's job.
+                # get_projection() only computes when no path exists yet.
+                try:
+                    if ENGINE is not None:
+                        proj = dict(ENGINE.get_projection())
+                        proj["simulated"] = True
+                        self._send_json(200, proj); return
+                except Exception:
+                    pass
                 self._send_json(200, _do_control("projection", {})); return
             if path == "/diagnostics":
                 st = _state(); self._send_json(200, {"diagnostics": st.get("signal_status"), "symbol": st.get("symbol"), "price": st.get("price"), "provider": st.get("provider"), "simulated": True}); return

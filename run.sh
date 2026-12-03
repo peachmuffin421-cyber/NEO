@@ -34,6 +34,88 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# --- 0. Kill any other process already listening on the selected dashboard port ---
+# Paste this FIRST THING, right after `set -euo pipefail` + `cd "$(dirname "$0")"` in run.sh.
+# It kills ONLY the process(es) LISTENING on that port — not every python3 / main.py.
+# It does NOT kill on --help / --check, and does NOT kill if ENABLE_DASHBOARD=0.
+# Port resolution matches run.sh: shell-exported DASHBOARD_PORT wins over .env, else 8080.
+_KILL_SKIP=0
+case "${1:-}" in
+  --help|-h|help|--check|--dry-run) _KILL_SKIP=1 ;;
+esac
+if [ "$_KILL_SKIP" = "0" ]; then
+  # --- resolve ENABLE_DASHBOARD early (env > .env > 1) ---
+  _KILL_ENABLED="${ENABLE_DASHBOARD:-}"
+  if [ -z "${_KILL_ENABLED+x}" ] || [ -z "$_KILL_ENABLED" ]; then
+    if [ -f .env ]; then
+      _KILL_ENABLED="$(grep -E '^[[:space:]]*(export[[:space:]]+)?ENABLE_DASHBOARD[[:space:]]*=' .env 2>/dev/null | tail -n 1 | sed -E "s/^[[:space:]]*(export[[:space:]]+)?ENABLE_DASHBOARD[[:space:]]*=[[:space:]]*//; s/^['\"]//; s/['\"][[:space:]]*$//" || true)"
+    fi
+    if [ -z "$_KILL_ENABLED" ]; then _KILL_ENABLED="1"; fi
+  fi
+  if [ "$_KILL_ENABLED" = "1" ]; then
+    # --- resolve DASHBOARD_PORT early (env > .env > 8080) ---
+    if [ -n "${DASHBOARD_PORT+x}" ] && [ -n "${DASHBOARD_PORT:-}" ]; then
+      _KILL_PORT="${DASHBOARD_PORT}"
+    elif [ -f .env ]; then
+      _KILL_PORT="$(grep -E '^[[:space:]]*(export[[:space:]]+)?DASHBOARD_PORT[[:space:]]*=' .env 2>/dev/null | tail -n 1 | sed -E "s/^[[:space:]]*(export[[:space:]]+)?DASHBOARD_PORT[[:space:]]*=[[:space:]]*//; s/^['\"]//; s/['\"][[:space:]]*$//" || true)"
+      if [ -z "$_KILL_PORT" ]; then _KILL_PORT="8080"; fi
+    else
+      _KILL_PORT="8080"
+    fi
+    if [[ "$_KILL_PORT" =~ ^[0-9]+$ ]] && [ "$_KILL_PORT" -ge 1 ] && [ "$_KILL_PORT" -le 65535 ]; then
+      # --- find PIDs LISTENING on that port (ss first, fuser fallback) ---
+      _KILL_PIDS=""
+      if command -v ss >/dev/null 2>&1; then
+        _KILL_PIDS="$(ss -ltnpH "sport = :${_KILL_PORT}" 2>/dev/null | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | sort -u || true)"
+      fi
+      if [ -z "$_KILL_PIDS" ] && command -v fuser >/dev/null 2>&1; then
+        _KILL_PIDS="$(fuser "${_KILL_PORT}/tcp" 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -u || true)"
+      fi
+      if [ -z "$_KILL_PIDS" ] && command -v lsof >/dev/null 2>&1; then
+        _KILL_PIDS="$(lsof -t -iTCP:"${_KILL_PORT}" -sTCP:LISTEN 2>/dev/null | sort -u || true)"
+      fi
+      if [ -n "$_KILL_PIDS" ]; then
+        for _KILL_PID in $_KILL_PIDS; do
+          # Never kill this run.sh itself
+          if [ "$_KILL_PID" = "$$" ]; then continue; fi
+          echo "Killing old process ${_KILL_PID} listening on port ${_KILL_PORT}..." >&2
+          kill "$_KILL_PID" 2>/dev/null || true
+        done
+        # Give them up to 5s to exit cleanly, then SIGKILL survivors still listening
+        for _i in 1 2 3 4 5 6 7 8 9 10; do
+          sleep 0.5
+          _STILL=""
+          if command -v ss >/dev/null 2>&1; then
+            _STILL="$(ss -ltnpH "sport = :${_KILL_PORT}" 2>/dev/null | sed -n 's/.*pid=\([0-9][0-9]*\).*/\1/p' | sort -u || true)"
+          fi
+          if [ -z "$_STILL" ]; then break; fi
+          if [ "$_i" = "10" ]; then
+            for _KILL_PID in $_STILL; do
+              if [ "$_KILL_PID" = "$$" ]; then continue; fi
+              echo "Force-killing ${_KILL_PID} still on port ${_KILL_PORT}..." >&2
+              kill -9 "$_KILL_PID" 2>/dev/null || true
+            done
+          fi
+        done
+        sleep 0.2
+        if command -v ss >/dev/null 2>&1 && ss -ltnH "sport = :${_KILL_PORT}" 2>/dev/null | grep -q .; then
+          echo "Warning: port ${_KILL_PORT} still in use after kill — continuing, main.py will report the bind failure." >&2
+        else
+          echo "Port ${_KILL_PORT} freed." >&2
+        fi
+      fi
+      unset _KILL_PIDS _KILL_PID _STILL _i
+    else
+      echo "Warning: skipping port-kill, DASHBOARD_PORT is invalid: ${_KILL_PORT}" >&2
+    fi
+    unset _KILL_PORT
+  fi
+  unset _KILL_ENABLED
+fi
+unset _KILL_SKIP
+# --- end port-kill block ---
+
+
 # --- Single source of truth for var lists (was 4 copies of PUSH_* list, 3 of the rest) ---
 _NON_TOKEN_VARS=(TELEGRAM_CHAT_ID SYMBOL UPDATE_INTERVAL ENABLE_DASHBOARD DASHBOARD_PORT ENABLE_DASHBOARD_CONTROLS DASHBOARD_TOKEN)
 _PUSH_VARS=(PUSH_ON_SIGNAL PUSH_ON_EXECUTION PUSH_ON_FVG PUSH_ON_CLOSE PUSH_DEDUP_WINDOW_MS)

@@ -2626,10 +2626,13 @@ class AEEA_Engine:
     # ========================================================================
     # The FF's M()/N() count ADX (iA[0]) exactly once: inside the
     # `for i in range(13)` loop. In Edition 2, a follow-up block re-tested
-    # iA[0] with `_cmp_frac`, double-counting ADX and allowing m/n to
-    # reach 14 instead of 13. That double-count is removed here. m and n
-    # can now reach at most 13, exactly matching the FF's counting rule,
-    # and the δ(m−n−2)=1 gate fires exactly when the FF's gate fires.
+    # iA[0] with `_cmp_frac`, double-counting ADX. That ADX double-count
+    # is removed here.
+    # Cap is 14, not 13: 13 iA votes + 1 Ichimoku-pair vote
+    # (iIHKt AND iIHKk both beyond the threshold). The Ichimoku vote is
+    # a separate FF vote, not the removed ADX re-test, so m and n can
+    # reach at most 14. H/L still fire at m/n >= 12, and the
+    # δ(m−n−2)=1 gate is unchanged.
     # ========================================================================
     def _M(self, j: int) -> int:
         st = self.state

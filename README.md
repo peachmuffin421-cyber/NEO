@@ -81,6 +81,7 @@ Binds `127.0.0.1` only. View it via Cloud Shell Web Preview. Auto-refreshes ever
 - Dashed purple arc-length projection path
 - FVG horizontal lines (engine + manual display-only overlays)
 - Engine panel: symbol, price, regime, tick, m / n, signal, provider, bars, signals, open simulated orders
+- Premium / Discount chart uses the same `market_imbalance = m - n - 2` as the Engine panel and `GET /api/state`, not raw `m - n`, so the chart and the panel can never disagree on regime
 - Order ticket: side, lot, SL, TP, place simulated order, close by ticket, close all
 - Settings panel: current settings, apply StopLoss / TakeProfit / lot via `apply_settings`
 - Symbol switch, pause / resume feed, projection refresh, test push
@@ -159,9 +160,9 @@ bash run.sh
 
 - `TELEGRAM_BOT_TOKEN`: prompted hidden every session restart, exported in memory only, never written to `.env` or disk. If it is already exported in this shell, it is reused for this run only. Prompted **after** `.env` is written, so it can never land in `.env`.
 - Everything else is persisted to `.env` (mode 600) and reloaded next run: `TELEGRAM_CHAT_ID`, `SYMBOL`, `UPDATE_INTERVAL`, `ENABLE_DASHBOARD`, `DASHBOARD_PORT`, `ENABLE_DASHBOARD_CONTROLS`, `DASHBOARD_TOKEN`, plus any `PUSH_*` vars in the environment.
-- If `.env` ever contains a `TELEGRAM_BOT_TOKEN` line, `run.sh` strips it on load and never writes it back.
+- If `.env` ever contains a `TELEGRAM_BOT_TOKEN` line, `run.sh` strips it on load and never writes it back — including indented or spaced variants such as ` TELEGRAM_BOT_TOKEN=...` or `TELEGRAM_BOT_TOKEN =...`.
 - Defaults if unset: `SYMBOL=BTC-USD`, `UPDATE_INTERVAL=30`, `ENABLE_DASHBOARD=1`, `DASHBOARD_PORT=8080`, `ENABLE_DASHBOARD_CONTROLS=0`.
-- Shell-exported vars win over `.env` and are saved back. Values containing spaces are preserved: shell values are saved/restored without space-splitting, and `.env` values are written quoted so they round-trip through `source .env`.
+- Shell-exported vars win over `.env` and are saved back. Values containing spaces are preserved: shell values are saved/restored without space-splitting, and `.env` values are written quoted so they round-trip through `source .env`. Prompted values are trimmed of leading/trailing whitespace only — internal spaces are kept, so a `DASHBOARD_TOKEN` passphrase containing spaces is not corrupted.
 - Config is validated before starting: `UPDATE_INTERVAL` must be a positive integer, `DASHBOARD_PORT` must be 1–65535, `ENABLE_DASHBOARD` / `ENABLE_DASHBOARD_CONTROLS` must be `0` or `1`. Bad config exits with a clear message instead of a silent engine crash.
 - Empty `DASHBOARD_TOKEN` is rejected when controls are on, like the other prompts. Preflight before starting: `python3` must exist, `main.py` must exist, `dashboard.py` must exist when the dashboard is enabled. A port that already looks in use prints a warning.
 

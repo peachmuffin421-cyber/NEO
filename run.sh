@@ -70,11 +70,12 @@ esac
 
 # --- Helpers (one copy each; previously each prompt / preflight was inlined 2-3x) ---
 # Strip any token line from a file (never let the token persist).
+# Matches with optional leading whitespace / spaces around '='.
 _strip_token_line() {
   # $1 = file. Removes lines starting with TELEGRAM_BOT_TOKEN= (with optional export).
   local f="$1"
   if [ -f "$f" ]; then
-    grep -v -E '^(export[[:space:]]+)?TELEGRAM_BOT_TOKEN=' "$f" > "$f.tmp" || true
+    grep -v -E '^[[:space:]]*(export[[:space:]]+)?TELEGRAM_BOT_TOKEN[[:space:]]*=' "$f" > "$f.tmp" || true
     mv "$f.tmp" "$f"
   fi
 }
@@ -93,7 +94,10 @@ _prompt_required() {
   else
     if ! IFS= read -r _val; then echo "$_var is required." >&2; exit 2; fi
   fi
-  _val="$(printf '%s' "$_val" | tr -d '[:space:]')"
+# Trim leading/trailing whitespace only; internal spaces are kept
+  # (a DASHBOARD_TOKEN passphrase may contain them).
+  _val="${_val#"${_val%%[![:space:]]*}"}"
+  _val="${_val%"${_val##*[![:space:]]}"}"
   if [ -z "$_val" ]; then echo "$_var is required." >&2; exit 2; fi
   printf -v "$_var" '%s' "$_val"
 }

@@ -1,17 +1,30 @@
 # ============================================================
-# FIXED VERSION - dashboard.py - NOT the original upload
-# File: dashboard_FIXED_chart_renders.txt
-# Fix 1: 10x JS \' escapes that Python's """ string was eating
-#        (renderSymbols / openTF / openIndicator / orders Close /
-#        whole <script> died, canvas stayed blank.
-# Fix 2: Proxy-aware API_BASE - /proxy/8080 without trailing slash
-#        no longer fetches /proxy/api/state -> 404.
-# Verified in real Chromium (not mock Node): /, /proxy/8080/,
-# /proxy/8080 all show 'connected - 200 bars' + candles.
+# UPDATED VERSION - dashboard.py - BB family + Arc-Length restored
+# Fix 1 (kept): JS \' escapes that Python's """ string was eating.
+# Fix 2 (kept): Proxy-aware API_BASE - /proxy/8080 without trailing
+#        slash no longer fetches /proxy/api/state -> 404.
+# Fix 3 (this version): BB family restored to original spec.
+#        - Default ON (was OFF, so it looked missing on load).
+#        - BigInt-backed accumulators, population sd, dev=2,
+#          final Math.sqrt only is float64.
+#        - Graded alpha 0.06 at p3 -> 0.28 at p60, upper green
+#          rgba(0,255,136,a), lower white rgba(255,255,255,a).
+#        - Cache by bars ref + last timestamp + last close.
+#        - Skips null / zero closes. Y-range includes family extremes.
+# Fix 4 (this version): Arc-Length projection restored to original.
+#        - Default ON. Dashed purple path ahead of last bar, with
+#          soft gradient fill + end-label (kind / trigger / end price).
+#        - True forward bars, not squeezed into 35% of width.
+#        - Scroll-ahead: offsetBars in [-path.length, 0], seam marker
+#          at real / projected boundary, drag / buttons to reach TP.
+#        - computed_at gating: a poll with unchanged computed_at does
+#          NOT replace the held projection.
+# No mock-live claim: verification is ephemeral-session only -
+# py_compile + static API_BASE check + pure-function BB parity.
 # To use: rename to dashboard.py
 # ============================================================
 # dashboard.py - UPDATED: chart + preview-disconnect fixes
-#  - JS uses relative API_BASE (works at / and at /proxy/8080/ etc.), not absolute /api/state
+#  - JS uses relative API_BASE (works at / and at /proxy/8080/ etc.)
 #  - fetchState has in-flight guard so a slow poll cannot pile up
 #  - drawChart guards missing/non-array S.ohlcv instead of blank canvas
 #  - HTTP/1.1 keep-alive + BrokenPipe/ConnectionReset guards on all wfile writes
@@ -39,11 +52,9 @@ CONTROLS_ENABLED = False
 DASHBOARD_TOKEN = ""
 PAUSED = {"paused": False}
 SYMBOL_MAP = {}
-# SYMBOL is NOT cached here. _live_symbol() reads it fresh.
 MANUAL_FVG = []
 # Bollinger family: 58 periods, 3..60 inclusive, multiplier 2.0.
-# Upper bands are green, lower bands are white. No mid band is drawn:
-# the family is defined by its upper/lower envelope pair per period.
+# Upper bands are green, lower bands are white. No mid band is drawn.
 BOLLINGER_PERIODS = list(range(3, 61))
 BOLLINGER_MULT = 2.0
 BOLLINGER_UPPER_COLOR = "#00ff88"
@@ -52,10 +63,11 @@ BOLLINGER_LOWER_COLOR = "#ffffff"
 def _bollinger_family(closes):
     """Return {period: [{upper, lower} | None, ...]} for periods 3..60.
 
-    Population standard deviation, multiplier 2.0, same formula the
-    dashboard's single-period bollinger() used. ``None`` where fewer
+    Population standard deviation, multiplier 2.0. ``None`` where fewer
     than ``period`` closes are available. Pure function, no engine
-    dependency, so it is unit-testable standalone.
+    dependency, so it is unit-testable standalone. This powers
+    GET /bollinger only. The drawn chart family is computed in JS with
+    BigInt accumulators (original spec) - see computeBollingerFamily().
     """
     out = {}
     n = len(closes or [])
@@ -304,6 +316,9 @@ h1{font-size:18px;margin:0 0 4px}.sub{color:#6688aa;font-size:12px;margin-bottom
 button,select,input{background:#14203a;color:#aaccff;border:1px solid #4488aa;border-radius:6px;padding:6px 10px;font-size:13px}
 button.primary{background:#224466;color:#fff}button.danger{background:#4a1a26;border-color:#ff4466}
 button.active{background:#00ff88;color:#000}
+button.bb-on{background:#00331a;color:#00ff88;border-color:#00ff88}
+button.arc-on{background:#2a1440;color:#cc88ff;border-color:#aa66ff}
+button.vol-on{background:#14203a;color:#aaccff;border-color:#4488aa}
 canvas{width:100%;height:320px;background:#050510;border:1px solid #335577;border-radius:10px;display:block}
 table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}td,th{border-bottom:1px solid #232a3d;padding:6px 8px;text-align:left}th{color:#6688aa}
 .panel{background:#0a0a18;border:1px solid #335577;border-radius:10px;padding:10px;margin-bottom:10px}
@@ -314,6 +329,12 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}td,th{bo
 .symItem{padding:8px;border-bottom:1px solid #232a3d;cursor:pointer}.symItem:hover{background:#224466}
 .toast{border:1px solid #335577;border-radius:8px;padding:8px;margin:4px 0;font-size:12px}
 .small{font-size:12px;color:#6688aa}
+.bb-title,.arc-title{font-weight:bold;cursor:pointer;font-size:13px}
+.bb-body,.arc-body{font-size:12px;color:#aaccff;margin-top:4px}
+.bb-swatch{display:inline-block;width:12px;height:3px;background:#00ff88;vertical-align:middle}
+.bb-swatch.lower{background:#fff}
+.arc-swatch{display:inline-block;width:12px;height:0;border-top:2px dashed #aa66ff;vertical-align:middle}
+.hidden{display:none}
 </style>
 <h1>AE EA &mdash; TWA-like dashboard <span class=badge>SIMULATED &middot; NO BROKER</span> <span class=badge warn id=connBadge>bot relay: getUpdates-polling</span></h1>
 <div class=sub>Push-only is gone. Bot commands and dashboard controls go through the same handler. Execution is SIMULATED: instant fill at last price, no broker, no real fill. Auto-refreshes every <span id=ival>5</span>s.</div>
@@ -326,14 +347,22 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}td,th{bo
 <button id=btnViewRegime onclick="setView('regime')">REGIME</button>
 <button onclick="openIndicator()">+ IND</button>
 <button onclick="toggleFvgPanel()">&#8497;_VG list</button>
-<button id=btnBB onclick="toggleBB()" title="Bollinger family: 58 periods, 3-60. Upper = green, lower = white.">BB</button>
-<button id=btnVol onclick="toggleVol()">VOL</button>
-<button id=btnArc onclick="toggleArc()">ARC</button>
+<button id=btnBB onclick="toggleBB()" class="bb-on" title="Bollinger family: 58 periods, 3-60. Upper = green, lower = white.">BBx58</button>
+<button id=btnVol onclick="toggleVol()" class="vol-on active">VOL</button>
+<button id=btnArc onclick="toggleArc()" class="arc-on active">ARC</button>
 <button onclick="ctl('projection')">Refresh projection</button>
 <button onclick="openSettings()">Settings</button>
 <button onclick="openHelp()">Help</button>
-
 </div>
+<div class=toolbar>
+<button onclick="scrollBack()">&#9664; Back</button>
+<button onclick="scrollForward()">Forward &#9654;</button>
+<button onclick="resetView()">Reset view</button>
+<span class=small id=offsetLabel>view: live</span>
+<span class=small>Scroll forward to reach projected TP. Seam = real / projected boundary.</span>
+</div>
+<div id=bbLegend class="panel"><div class=bb-title id=bbLegendTitle>BBx58 <span id=bbLegendToggle>[+]</span></div><div class=bb-body id=bbLegendBody><div><span class=bb-swatch></span> Upper (green, p3 to p60)</div><div><span class="bb-swatch lower"></span> Lower (white, p3 to p60)</div><div>Period 3 = faintest &middot; Period 60 = strongest</div><div>Population sd, dev=2, close, shift=0</div><div style="opacity:.7">BigInt accumulators are exact; final Math.sqrt is float64.</div></div></div>
+<div id=arcLegend class="panel"><div class=arc-title id=arcLegendTitle>ARC Projection <span id=arcLegendToggle>[+]</span></div><div class=arc-body id=arcLegendBody><div><span class=arc-swatch></span> Projected path (dashed, ahead of last bar)</div><div>Branch: <span id=arc-branch>-</span></div><div>Horizon: <span id=arc-horizon>-</span> bars</div><div>Provider: <span id=arc-provider>-</span></div><div>Trigger: <span id=arc-trigger>-</span></div><div>Scroll forward past last bar to reach projected TP.</div></div></div>
 <div class=grid id=cards></div>
 <div id=viewChart>
 <div style="display:flex;justify-content:space-between"><b id=chartHeader>Chart</b><span id=crosshairReadout class=small>Hover chart for OHLC + crosshair</span></div>
@@ -395,10 +424,15 @@ table{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}td,th{bo
 JSON relay: {"action":"symbol","symbol":"ETH-USD"}
 JSON relay: {"action":"order","side":"BUY","lot":"0.01","sl":"90","tp":"110"}
 Only the bound chat (TELEGRAM_CHAT_ID) is answered.
+BBx58: 58 periods 3-60, BigInt, graded alpha 0.06-0.28. ARC: forward bars, seam marker, computed_at gated.
 </pre><button onclick="closeModal('modalHelp')">Close</button></div></div>
 <script>
-let S=null, TF=1, chartType='CANDLES', view='chart', showBB=false, showVol=true, showArc=true, subPanels=[];
+let S=null, TF=1, chartType='CANDLES', view='chart', showBB=true, showVol=true, showArc=true, subPanels=[];
 let cross={x:null,y:null}; let _aggCache=null, _famCache=null;
+let offsetBars=0;
+let _bbCache=null, _bbCacheBarsRef=null, _bbCacheLastTs='', _bbCacheLastClose=NaN;
+let _heldProjection=null, _heldProjectionComputedAt='';
+const BB_MIN_PERIOD=3, BB_MAX_PERIOD=60, BB_SCALE=1000000000000n;
 function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;')}
 const API_BASE=(()=>{const m=location.pathname.match(/^\/proxy\/\d+/); if(m) return m[0]+'/'; return (location.pathname.replace(/\/[^\/]*$/, '/')||'/')})();
 async function api(path,opts){const url=path.startsWith('/')?API_BASE+path.replace(/^\//,''):API_BASE+path; const r=await fetch(url,opts); const t=await r.text(); let j={}; try{j=t?JSON.parse(t):{}}catch(e){j={__parse_error:t.slice(0,200)}}; if(!r.ok) throw new Error('HTTP '+r.status+' '+(j.error||'')); return j}
@@ -417,23 +451,32 @@ function setView(v){view=v; document.getElementById('viewChart').style.display=v
 function openIndicator(){document.getElementById('modalInd').classList.add('open'); const names=['RSI','CCI','Stochastic','ADX','Momentum','MFI']; document.getElementById('indList').innerHTML=names.map(n=>'<button onclick="addInd(\\''+n+'\\')">'+n+'</button>').join(' ')}
 function addInd(n){if(!subPanels.includes(n)) subPanels.push(n); closeModal('modalInd'); render()}
 function toggleFvgPanel(){const el=document.getElementById('fvgList'); el.style.display=el.style.display==='none'?'block':'none'}
-function toggleBB(){showBB=!showBB; document.getElementById('btnBB').classList.toggle('active',showBB); render()}
+function syncBbToggleUi(){const b=document.getElementById('btnBB'); if(b) b.classList.toggle('bb-on',showBB); const lg=document.getElementById('bbLegend'); if(lg) lg.style.display=showBB?'block':'none'}
+function syncArcToggleUi(){const b=document.getElementById('btnArc'); if(b) b.classList.toggle('arc-on',showArc); const lg=document.getElementById('arcLegend'); if(lg) lg.style.display=showArc?'block':'none'}
+function toggleBB(){showBB=!showBB; invalidateBbCache(); syncBbToggleUi(); render()}
 function toggleVol(){showVol=!showVol; document.getElementById('btnVol').classList.toggle('active',showVol); render()}
-function toggleArc(){showArc=!showArc; document.getElementById('btnArc').classList.toggle('active',showArc); render()}
+function toggleArc(){showArc=!showArc; clampOffsetBars(); syncArcToggleUi(); render()}
+function clampOffsetBars(){const fwd=(showArc&&S&&S.projection&&S.projection.path)?S.projection.path.length:0; if(offsetBars<-fwd) offsetBars=-fwd; if(offsetBars>0) offsetBars=0; const el=document.getElementById('offsetLabel'); if(el) el.textContent=offsetBars===0?'view: live':'view: forward '+(-offsetBars)+' / '+fwd+' bars'; const ab=document.getElementById('arc-branch'); if(ab&&S&&S.projection) ab.textContent=(S.projection.meta||{}).kind||'-'; const ah=document.getElementById('arc-horizon'); if(ah&&S&&S.projection) ah.textContent=(S.projection.meta||{}).horizon||((S.projection.path||[]).length); const ap=document.getElementById('arc-provider'); if(ap&&S) ap.textContent=(S.projection.meta||{}).provider||S.provider||'-'; const at=document.getElementById('arc-trigger'); if(at&&S&&S.projection) at.textContent=S.projection.trigger||'-'}
+function scrollForward(){offsetBars-=5; clampOffsetBars(); render()}
+function scrollBack(){offsetBars+=5; clampOffsetBars(); render()}
+function resetView(){offsetBars=0; clampOffsetBars(); render()}
 function ctl(action,params){params=params||{}; return api('api/control',{method:'POST',headers:{'Content-Type':'application/json','X-Dashboard-Token':token()},body:JSON.stringify(Object.assign({action:action,token:token()},params))}).then(r=>{document.getElementById('ctlResult').textContent='['+action+'] '+JSON.stringify(r).slice(0,800); fetchState(); return r}).catch(e=>{document.getElementById('ctlResult').textContent='Control error: '+e+' (controls off? set ENABLE_DASHBOARD_CONTROLS=1 + DASHBOARD_TOKEN)'})}
 function placeOrder(){const p={side:document.getElementById('otSide').value,lot:document.getElementById('otLot').value,sl:document.getElementById('otSL').value,tp:document.getElementById('otTP').value}; api('api/control',{method:'POST',headers:{'Content-Type':'application/json','X-Dashboard-Token':token()},body:JSON.stringify(Object.assign({action:'order',token:token()},p))}).then(r=>{document.getElementById('orderResult').textContent='SIMULATED: '+JSON.stringify(r).slice(0,600); fetchState()}).catch(e=>{document.getElementById('orderResult').textContent='Order error: '+e})}
 function addFvg(){const p={price:document.getElementById('fvgPrice').value,type:document.getElementById('fvgType').value}; ctl('fvg_add',p)}
 function openSettings(){if(!S) return; document.getElementById('modalSettings').classList.add('open'); const st=S.settings||{}; const keys=['max','min','Cc','cC','Memory','safetyOffSwitch','StopLoss','TakeProfit','lot','slip','Commssion']; document.getElementById('settingsForm').innerHTML=keys.map(k=>'<div class=row><label>'+k+'</label><input id=set_'+k+' value="'+esc(st[k]==null?'':st[k])+'"></div>').join('')}
 function saveSettings(){const keys=['max','min','Cc','cC','Memory','safetyOffSwitch','StopLoss','TakeProfit','lot','slip','Commssion']; const p={}; keys.forEach(k=>{let v=document.getElementById('set_'+k).value; if(v==='true') v=true; else if(v==='false') v=false; p[k]=v}); ctl('apply_settings',p).then(()=>closeModal('modalSettings'))}
 function _aggTs(b){const raw=String(b&&b.timestamp!=null?b.timestamp:''); if(!raw) return NaN; return Date.parse(raw.replace(' ','T'))}function aggregate(bars,mins){if(mins<=1) return bars; const sorted=bars.slice().sort((a,b)=>{const ta=_aggTs(a),tb=_aggTs(b); if(isNaN(ta)&&isNaN(tb)) return 0; if(isNaN(ta)) return 1; if(isNaN(tb)) return -1; return ta-tb}); const out=[]; let cur=null, curKey=null; sorted.forEach((b,bi)=>{let key=null; const ts=_aggTs(b); if(!isNaN(ts)) key=Math.floor(ts/(mins*60000)); else key='idx:'+bi; if(cur===null||key!==curKey){if(cur) out.push(cur); cur={open:b.open,high:b.high,low:b.low,close:b.close,volume:b.volume,timestamp:b.timestamp}; curKey=key} else {cur.high=Math.max(cur.high,b.high); cur.low=Math.min(cur.low,b.low); cur.close=b.close; cur.volume+=b.volume}}); if(cur) out.push(cur); return out}
-function bollinger(closes,period,mult){const out=[]; for(let i=0;i<closes.length;i++){if(i<period-1){out.push(null); continue} const w=closes.slice(i-period+1,i+1); const m=w.reduce((a,b)=>a+b,0)/period; const sd=Math.sqrt(w.reduce((a,b)=>a+(b-m)*(b-m),0)/period); out.push({mid:m,upper:m+mult*sd,lower:m-mult*sd})} return out}
-function bollingerFamily(closes,periods,mult){const fam={}; (periods||[]).forEach(p=>{fam[p]=bollinger(closes,p,mult).map(v=>v?{upper:v.upper,lower:v.lower}:null)}); return fam}
+function bbToBigFixed(x){if(!isFinite(x)) return 0n; const s=Number(x).toFixed(12); const neg=s.startsWith('-'); const sAbs=neg?s.slice(1):s; const parts=sAbs.split('.'); const intPart=parts[0]||'0'; const fracPart=(parts[1]||'').padEnd(12,'0').slice(0,12); const combined=intPart+fracPart; let bi=0n; for(let i=0;i<combined.length;i++){bi=bi*10n+BigInt(combined.charCodeAt(i)-48)} return neg?-bi:bi}
+function bbFromBigFixed(bi){return Number(bi)/1e12}
+function invalidateBbCache(){_bbCache=null; _bbCacheBarsRef=null; _bbCacheLastTs=''; _bbCacheLastClose=NaN}
+function computeBollingerFamily(bars){if(!bars||bars.length<BB_MAX_PERIOD+1) return null; const n=bars.length; const lastBar=bars[n-1]; if(_bbCache&&_bbCacheBarsRef===bars&&_bbCacheLastTs===(lastBar.timestamp||'')&&_bbCacheLastClose===lastBar.close) return _bbCache; const closesBig=new Array(n); for(let i=0;i<n;i++) closesBig[i]=bbToBigFixed(bars[i].close); const upper=[]; const lower=[]; const upperColors=[]; const lowerColors=[]; for(let p=BB_MIN_PERIOD;p<=BB_MAX_PERIOD;p++){const up=new Array(n).fill(NaN); const lo=new Array(n).fill(NaN); const pBig=BigInt(p); for(let i=p-1;i<n;i++){let sum=0n; for(let k=i-p+1;k<=i;k++) sum+=closesBig[k]; const meanBig=sum/pBig; let vsum=0n; for(let k=i-p+1;k<=i;k++){const d=closesBig[k]-meanBig; vsum+=d*d} const varianceBig=vsum/(pBig*BB_SCALE); const variance=bbFromBigFixed(varianceBig); const sd=Math.sqrt(variance); const mean=bbFromBigFixed(meanBig); up[i]=mean+2*sd; lo[i]=mean-2*sd} upper.push(up); lower.push(lo); const t=(p-BB_MIN_PERIOD)/(BB_MAX_PERIOD-BB_MIN_PERIOD); const a=0.06+(0.28-0.06)*t; upperColors.push('rgba(0,255,136,'+a.toFixed(3)+')'); lowerColors.push('rgba(255,255,255,'+a.toFixed(3)+')')} _bbCache={upper,lower,upperColors,lowerColors,periods:58}; _bbCacheBarsRef=bars; _bbCacheLastTs=lastBar.timestamp||''; _bbCacheLastClose=lastBar.close; return _bbCache}
 function render(){if(!S) return; try{_renderBody()}catch(e){try{setConn('render: '+e,'warn')}catch(_){} console.warn('render body failed, still drawing chart',e)} try{drawChart()}catch(e){try{drawError(String(e))}catch(_){}} try{drawSubPanels()}catch(e){console.warn('subpanels failed',e)} return}function _renderBody(){if(!S) return; document.getElementById('symLabel').textContent=S.symbol||'?'; const cards=[['Symbol',S.symbol],['Price',S.price],['Regime',S.regime],['Tick',S.tick],['m / n',(S.m_count)+' / '+(S.n_count)+' @ h='+(S.h||'-')],['Signal',S.signal],['Provider',S.provider],['Bars',S.ohlcv_count!=null?S.ohlcv_count:S.bars],['Signals',S.signals],['Open simulated orders',(S.orders||[]).length],['Paused',S.paused?'YES':'no'],['Controls',S.controls?'on':'off']]; document.getElementById('cards').innerHTML=cards.map(c=>'<div class=card><div class=k>'+c[0]+'</div><div class=v>'+esc(c[1])+'</div></div>').join(''); const sel=document.getElementById('symSelect'); if(sel.options.length===0){sel.innerHTML=(S.symbols||[]).slice(0,200).map(s=>'<option>'+s+'</option>').join('')}; document.getElementById('chartHeader').textContent=(S.symbol||'')+'  |  Regime: '+(S.regime||'')+'  |  m/n: '+(S.m_count)+' / '+(S.n_count)+'  |  Signal: '+(S.signal||''); document.getElementById('gridBody').innerHTML=(S.ohlcv||[]).slice(-60).reverse().map(b=>'<tr><td>'+esc(b.timestamp)+'</td><td>'+b.open+'</td><td>'+b.high+'</td><td>'+b.low+'</td><td>'+b.close+'</td><td>'+b.volume+'</td></tr>').join(''); document.getElementById('regimeBody').innerHTML=(S.regime_map||[]).slice(-40).map(r=>'<tr><td>'+r.index+'</td><td>'+esc(r.regime)+'</td><td>'+(r.k?'Y':'')+'</td><td>'+(r.l?'Y':'')+'</td><td>'+r.premium+'</td><td>'+r.discount+'</td><td>'+r.hh+'</td><td>'+r.ll+'</td></tr>').join(''); document.getElementById('ordersBody').innerHTML=(S.orders||[]).map(o=>'<tr><td>#'+o.ticket+'</td><td>'+o.side+'</td><td>'+o.entry+'</td><td>'+o.sl+'</td><td>'+o.tp+'</td><td>'+o.lot+'</td><td>'+(o.pnl==null?'':o.pnl)+'</td><td><button onclick="ctl(\\'close\\',{ticket:'+o.ticket+'})">Close</button></td></tr>').join('')||'<tr><td colspan=8>No open simulated orders</td></tr>'; const proj=S.projection||{}; const meta=proj.meta||{}; const path=proj.path||[]; document.getElementById('projMeta').innerHTML='Kind: '+esc(meta.kind||'-')+'<br>Horizon: '+esc(meta.horizon||path.length)+'<br>Price now: '+esc(proj.current_price||S.price)+'<br>Signal: '+esc(proj.signal_level||'')+'<br>Path end: '+(path.length?esc(path[path.length-1].price):'-')+'<br>Trigger: '+esc(proj.trigger||'')+'<br>Computed: '+esc(proj.computed_at||''); document.getElementById('fvgList').innerHTML=(S.fvg||[]).map(f=>'<div>'+esc(f.type)+' @ '+esc(f.price)+' <span class=small>('+esc(f.source||'')+')</span></div>').join('')||'<div class=small>No FVG lines</div>'; const ss=S.signal_status||{}; document.getElementById('enginePanel').innerHTML='KC: '+ss.KC+' &middot; prime: '+ss.prime+' &middot; dime: '+ss.dime+' &middot; mem: '+ss.mem+' &middot; tag: '+ss.tag+' &middot; invert: '+ss.invert+' &middot; safety: '+ss.safety+'<br>on_track: '+ss.on_track_runs+' &middot; on_stand: '+ss.on_stand_runs+' &middot; trailing: '+(ss.trailing_stop_active?'active '+ss.trailing_stop_price:'-')+'<br>provider: '+esc(S.provider)+' &middot; updated: '+esc(S.updated); document.getElementById('botLog').innerHTML=(S.bot_log||[]).slice(-20).reverse().map(e=>'<div class=small>'+esc(e.ts)+' ['+esc(e.source)+'] '+esc(e.text)+' '+esc(e.result||'')+'</div>').join('')||'<div class=small>No bot relay activity yet. Send /help to the bot.</div>'; document.getElementById('toastStack').innerHTML=(S.recent||[]).slice(-20).reverse().map(t=>'<div class=toast>'+esc(JSON.stringify(t))+'</div>').join('');}
 function drawError(msg){const cv=document.getElementById('chartCanvas'); const ctx=cv.getContext('2d'); ctx.clearRect(0,0,cv.width,cv.height); ctx.fillStyle='#ff8888'; ctx.fillText('Server unreachable: '+msg,20,40); ctx.fillStyle='#aaccff'; ctx.fillText('Check terminal for Dashboard preview / OFF / FAILED, and DASHBOARD_PORT.',20,60)}
-function drawChart(){const cv=document.getElementById('chartCanvas'); const ctx=cv.getContext('2d'); try{if(cv.clientWidth>0&&cv.width!==cv.clientWidth) cv.width=cv.clientWidth}catch(e){} ctx.clearRect(0,0,cv.width,cv.height); if(!S||!Array.isArray(S.ohlcv)){ctx.fillStyle='#aaccff'; ctx.fillText('No OHLCV in /api/state response - check /health and /api/state',20,40); return} let bars=aggregate(S.ohlcv||[],TF); _aggCache=bars; if(!bars.length){ctx.fillStyle='#aaccff'; ctx.fillText('Waiting for OHLCV... (server reachable, engine has 0 bars - feed/seed failed, see logs)',20,40); ctx.fillText('Provider: '+(S.provider||'-')+' | updated: '+(S.updated||'-')+' | symbol: '+(S.symbol||'-'),20,60); ctx.fillText('Check terminal for Startup history seed / feed errors, then wait 1 bar-close (1 min).',20,80); return} const periods=S.bollinger_periods||[]; const mult=S.bollinger_mult!=null?S.bollinger_mult:2; const fam=showBB?bollingerFamily(bars.map(b=>b.close),periods,mult):{}; _famCache=fam; let prices=[]; bars.forEach(b=>{prices.push(b.high,b.low)}); (S.fvg||[]).forEach(f=>prices.push(parseFloat(f.price))); (S.premium_series||[]).forEach(v=>{if(v>0) prices.push(v)}); (S.discount_series||[]).forEach(v=>{if(v>0) prices.push(v)}); if(showArc && S.projection && S.projection.path) S.projection.path.forEach(p=>prices.push(parseFloat(p.price))); if(showBB){periods.forEach(p=>{(fam[p]||[]).forEach(v=>{if(v) prices.push(v.upper,v.lower)})})}; let mn=Math.min.apply(null,prices), mx=Math.max.apply(null,prices); if(!isFinite(mn)||!isFinite(mx)){ctx.fillStyle='#ff8888'; ctx.fillText('OHLCV bars have no valid prices (all NaN) - feed data is bad',20,40); return} if(mx===mn){mx=mn+1} const pad=(mx-mn)*0.08; mn-=pad; mx+=pad; const W=cv.width, H=cv.height, volH=showVol?50:0, plotH=H-volH-10; function y(p){return 10+(mx-p)/(mx-mn)*plotH} function x(i){return (i+0.5)/Math.max(bars.length,1)*W}; ctx.strokeStyle='#1a2440'; ctx.beginPath(); for(let i=0;i<5;i++){const yy=10+i*plotH/4; ctx.moveTo(0,yy); ctx.lineTo(W,yy)}; ctx.stroke(); ctx.fillStyle='#aaccff'; ctx.font='10px monospace'; ctx.textAlign='left'; for(let i=0;i<5;i++){const yy=10+i*plotH/4; const pv=mx-(yy-10)/plotH*(mx-mn); ctx.fillText(pv.toFixed(2),4,yy-2)}; if(showVol){let mv=Math.max.apply(null,bars.map(b=>b.volume||0))||1; bars.forEach((b,i)=>{ctx.fillStyle=b.close>=b.open?'#0000ff':'#ff0000'; const h=(b.volume||0)/mv*volH; ctx.fillRect(x(i)-W/bars.length*0.4,H-h,W/bars.length*0.8,h)})}; if(showBB){ctx.setLineDash([]); ctx.lineWidth=1; periods.forEach(p=>{const s=fam[p]; ctx.strokeStyle=S.bollinger_upper_color||'#00ff88'; ctx.globalAlpha=0.35; ctx.beginPath(); let started=false; s.forEach((v,i)=>{if(!v||!isFinite(v.upper)) return; const yy=y(v.upper); if(!isFinite(yy)) return; if(!started){ctx.moveTo(x(i),yy); started=true} else ctx.lineTo(x(i),yy)}); ctx.stroke(); ctx.strokeStyle=S.bollinger_lower_color||'#ffffff'; ctx.beginPath(); started=false; s.forEach((v,i)=>{if(!v||!isFinite(v.lower)) return; const yy=y(v.lower); if(!isFinite(yy)) return; if(!started){ctx.moveTo(x(i),yy); started=true} else ctx.lineTo(x(i),yy)}); ctx.stroke()}); ctx.globalAlpha=1}; bars.forEach((b,i)=>{const cx=x(i), bw=Math.max(2,W/bars.length*0.7); if(chartType==='LINE'){ctx.strokeStyle='#44ddff'; ctx.beginPath(); if(i>0) ctx.moveTo(x(i-1),y(bars[i-1].close)); else ctx.moveTo(cx,y(b.close)); ctx.lineTo(cx,y(b.close)); ctx.stroke(); return}; ctx.strokeStyle=b.close>=b.open?'#0000ff':'#ff0000'; ctx.fillStyle=ctx.strokeStyle; ctx.beginPath(); ctx.moveTo(cx,y(b.high)); ctx.lineTo(cx,y(b.low)); ctx.stroke(); ctx.fillRect(cx-bw/2,y(Math.max(b.open,b.close)),bw,Math.max(1,Math.abs(y(b.open)-y(b.close))))}); ctx.strokeStyle='rgba(170,102,255,0.5)'; ctx.setLineDash([4,4]); ctx.beginPath(); let st=false; const _prem=(S.premium_series||[]).slice(-bars.length); const _offP=Math.max(0,bars.length-_prem.length); _prem.forEach((v,i)=>{if(!v||v<=0){st=false; return} const xx=x(i+_offP); if(!st){ctx.moveTo(xx,y(v)); st=true} else ctx.lineTo(xx,y(v))}); ctx.stroke(); ctx.beginPath(); st=false; const _disc=(S.discount_series||[]).slice(-bars.length); const _offD=Math.max(0,bars.length-_disc.length); _disc.forEach((v,i)=>{if(!v||v<=0){st=false; return} const xx=x(i+_offD); if(!st){ctx.moveTo(xx,y(v)); st=true} else ctx.lineTo(xx,y(v))}); ctx.stroke(); ctx.setLineDash([]); (S.fvg||[]).forEach(f=>{const p=parseFloat(f.price); ctx.strokeStyle=(f.type==='top'?'#4488ff':'#ff4466'); ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(0,y(p)); ctx.lineTo(W,y(p)); ctx.stroke(); ctx.setLineDash([])}); const ss=S.signal_status||{}; if(ss.trailing_stop_active){const p=parseFloat(ss.trailing_stop_price); if(!isNaN(p)&&p>0){ctx.strokeStyle='#ffaa44'; ctx.setLineDash([2,3]); ctx.beginPath(); ctx.moveTo(0,y(p)); ctx.lineTo(W,y(p)); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle='#ffaa44'; ctx.fillText('trail '+p.toFixed(2),4,y(p)-4)}}; (S.recent_signals||[]).forEach(sig=>{if(sig.kind!=='signal') return; const p=parseFloat(sig.price); if(isNaN(p)) return; ctx.fillStyle=sig.type==='BUY'?'#00ff88':sig.type==='SELL'?'#ff4466':'#ffaa44'; ctx.beginPath(); ctx.arc(W-20,y(p),5,0,2*Math.PI); ctx.fill()}); if(showArc && S.projection && S.projection.path && S.projection.path.length){ctx.strokeStyle='#aa66ff'; ctx.setLineDash([5,4]); ctx.beginPath(); const startX=x(bars.length-1); const lastP=parseFloat(bars[bars.length-1].close); ctx.moveTo(startX,y(lastP)); S.projection.path.forEach((pt,i)=>{ctx.lineTo(startX+(i+1)/S.projection.path.length*W*0.35, y(parseFloat(pt.price)))}); ctx.stroke(); ctx.setLineDash([])}; if(cross.x!=null){ctx.strokeStyle='#6688aa'; ctx.setLineDash([3,3]); ctx.beginPath(); ctx.moveTo(cross.x,0); ctx.lineTo(cross.x,H); ctx.moveTo(0,cross.y); ctx.lineTo(W,cross.y); ctx.stroke(); ctx.setLineDash([])}}
+function drawChart(){const cv=document.getElementById('chartCanvas'); const ctx=cv.getContext('2d'); try{if(cv.clientWidth>0&&cv.width!==cv.clientWidth) cv.width=cv.clientWidth}catch(e){} ctx.clearRect(0,0,cv.width,cv.height); if(!S||!Array.isArray(S.ohlcv)){ctx.fillStyle='#aaccff'; ctx.fillText('No OHLCV in /api/state response - check /health and /api/state',20,40); return} let bars=aggregate(S.ohlcv||[],TF); _aggCache=bars; if(!bars.length){ctx.fillStyle='#aaccff'; ctx.fillText('Waiting for OHLCV... (server reachable, engine has 0 bars - feed/seed failed, see logs)',20,40); ctx.fillText('Provider: '+(S.provider||'-')+' | updated: '+(S.updated||'-')+' | symbol: '+(S.symbol||'-'),20,60); ctx.fillText('Check terminal for Startup history seed / feed errors, then wait 1 bar-close (1 min).',20,80); return} clampOffsetBars(); const projPath=(showArc&&S.projection&&Array.isArray(S.projection.path))?S.projection.path:[]; const forward=projPath.length; const totalSlots=bars.length+forward; const viewLen=Math.max(1,bars.length); let windowStart=-offsetBars; if(windowStart<0) windowStart=0; if(windowStart>Math.max(0,totalSlots-viewLen)) windowStart=Math.max(0,totalSlots-viewLen); const bb=showBB?computeBollingerFamily(bars):null; _famCache=bb; let prices=[]; bars.forEach(b=>{prices.push(b.high,b.low)}); (S.fvg||[]).forEach(f=>prices.push(parseFloat(f.price))); (S.premium_series||[]).forEach(v=>{if(v>0) prices.push(v)}); (S.discount_series||[]).forEach(v=>{if(v>0) prices.push(v)}); projPath.forEach(p=>prices.push(parseFloat(p.price))); if(bb){for(let pi=0;pi<bb.periods;pi++){for(let i=0;i<bars.length;i++){const u=bb.upper[pi][i], l=bb.lower[pi][i]; if(isFinite(u)) prices.push(u); if(isFinite(l)) prices.push(l)}}}; let mn=Math.min.apply(null,prices), mx=Math.max.apply(null,prices); if(!isFinite(mn)||!isFinite(mx)){ctx.fillStyle='#ff8888'; ctx.fillText('OHLCV bars have no valid prices (all NaN) - feed data is bad',20,40); return} if(mx===mn){mx=mn+1} const pad=(mx-mn)*0.08; mn-=pad; mx+=pad; const W=cv.width, H=cv.height, volH=showVol?50:0, plotH=H-volH-10; function y(p){return 10+(mx-p)/(mx-mn)*plotH} function xForSlot(slot){return (slot-windowStart+0.5)/viewLen*W}; ctx.strokeStyle='#1a2440'; ctx.beginPath(); for(let i=0;i<5;i++){const yy=10+i*plotH/4; ctx.moveTo(0,yy); ctx.lineTo(W,yy)}; ctx.stroke(); ctx.fillStyle='#aaccff'; ctx.font='10px monospace'; ctx.textAlign='left'; for(let i=0;i<5;i++){const yy=10+i*plotH/4; const pv=mx-(yy-10)/plotH*(mx-mn); ctx.fillText(pv.toFixed(2),4,yy-2)}; if(showVol){let mv=Math.max.apply(null,bars.map(b=>b.volume||0))||1; bars.forEach((b,i)=>{if(i<windowStart||i>=windowStart+viewLen) return; ctx.fillStyle=b.close>=b.open?'#0000ff':'#ff0000'; const h=(b.volume||0)/mv*volH; const xx=xForSlot(i); ctx.fillRect(xx-W/viewLen*0.4,H-h,W/viewLen*0.8,h)})}; if(bb){ctx.lineWidth=1; for(let pi=0;pi<bb.periods;pi++){const upArr=bb.upper[pi]; const loArr=bb.lower[pi]; ctx.strokeStyle=bb.upperColors[pi]; ctx.beginPath(); let started=false; for(let i=0;i<bars.length;i++){const bar=bars[i]; if(!bar||typeof bar.close!=='number'||!isFinite(bar.close)||bar.close<=0){started=false; continue} const v=upArr[i]; if(!isFinite(v)) {started=false; continue} const xx=xForSlot(i); const yy=y(v); if(!started){ctx.moveTo(xx,yy); started=true} else ctx.lineTo(xx,yy)}; ctx.stroke(); ctx.strokeStyle=bb.lowerColors[pi]; ctx.beginPath(); started=false; for(let i=0;i<bars.length;i++){const bar=bars[i]; if(!bar||typeof bar.close!=='number'||!isFinite(bar.close)||bar.close<=0){started=false; continue} const v=loArr[i]; if(!isFinite(v)) {started=false; continue} const xx=xForSlot(i); const yy=y(v); if(!started){ctx.moveTo(xx,yy); started=true} else ctx.lineTo(xx,yy)}; ctx.stroke()}}; bars.forEach((b,i)=>{if(i<windowStart||i>=windowStart+viewLen) return; const cx=xForSlot(i), bw=Math.max(2,W/viewLen*0.7); if(chartType==='LINE'){ctx.strokeStyle='#44ddff'; ctx.beginPath(); if(i>0) ctx.moveTo(xForSlot(i-1),y(bars[i-1].close)); else ctx.moveTo(cx,y(b.close)); ctx.lineTo(cx,y(b.close)); ctx.stroke(); return}; ctx.strokeStyle=b.close>=b.open?'#0000ff':'#ff0000'; ctx.fillStyle=ctx.strokeStyle; ctx.beginPath(); ctx.moveTo(cx,y(b.high)); ctx.lineTo(cx,y(b.low)); ctx.stroke(); ctx.fillRect(cx-bw/2,y(Math.max(b.open,b.close)),bw,Math.max(1,Math.abs(y(b.open)-y(b.close))))}); ctx.strokeStyle='rgba(170,102,255,0.5)'; ctx.setLineDash([4,4]); ctx.beginPath(); let st=false; const _prem=(S.premium_series||[]).slice(-bars.length); const _offP=Math.max(0,bars.length-_prem.length); _prem.forEach((v,i)=>{if(!v||v<=0){st=false; return} const xx=xForSlot(i+_offP); if(!st){ctx.moveTo(xx,y(v)); st=true} else ctx.lineTo(xx,y(v))}); ctx.stroke(); ctx.beginPath(); st=false; const _disc=(S.discount_series||[]).slice(-bars.length); const _offD=Math.max(0,bars.length-_disc.length); _disc.forEach((v,i)=>{if(!v||v<=0){st=false; return} const xx=xForSlot(i+_offD); if(!st){ctx.moveTo(xx,y(v)); st=true} else ctx.lineTo(xx,y(v))}); ctx.stroke(); ctx.setLineDash([]); (S.fvg||[]).forEach(f=>{const p=parseFloat(f.price); ctx.strokeStyle=(f.type==='top'?'#4488ff':'#ff4466'); ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(0,y(p)); ctx.lineTo(W,y(p)); ctx.stroke(); ctx.setLineDash([])}); const ss=S.signal_status||{}; if(ss.trailing_stop_active){const p=parseFloat(ss.trailing_stop_price); if(!isNaN(p)&&p>0){ctx.strokeStyle='#ffaa44'; ctx.setLineDash([2,3]); ctx.beginPath(); ctx.moveTo(0,y(p)); ctx.lineTo(W,y(p)); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle='#ffaa44'; ctx.fillText('trail '+p.toFixed(2),4,y(p)-4)}}; (S.recent_signals||[]).forEach(sig=>{if(sig.kind!=='signal') return; const p=parseFloat(sig.price); if(isNaN(p)) return; ctx.fillStyle=sig.type==='BUY'?'#00ff88':sig.type==='SELL'?'#ff4466':'#ffaa44'; ctx.beginPath(); ctx.arc(W-20,y(p),5,0,2*Math.PI); ctx.fill()}); if(projPath.length){const meta=(S.projection.meta||{}); const lastClose=parseFloat(bars[bars.length-1].close); const startSlot=bars.length-1; const startX=xForSlot(startSlot); const startY=y(lastClose); const grad=ctx.createLinearGradient(0,10,0,10+plotH); grad.addColorStop(0,'rgba(170,102,255,0.22)'); grad.addColorStop(1,'rgba(170,102,255,0.02)'); ctx.fillStyle=grad; ctx.beginPath(); ctx.moveTo(startX,startY); projPath.forEach((pt,k)=>{ctx.lineTo(xForSlot(bars.length+k),y(parseFloat(pt.price)))}); const lastX=xForSlot(bars.length+projPath.length-1); ctx.lineTo(lastX,10+plotH); ctx.lineTo(startX,10+plotH); ctx.closePath(); ctx.fill(); ctx.strokeStyle='#aa66ff'; ctx.setLineDash([5,4]); ctx.beginPath(); ctx.moveTo(startX,startY); projPath.forEach((pt,k)=>{ctx.lineTo(xForSlot(bars.length+k),y(parseFloat(pt.price)))}); ctx.stroke(); ctx.setLineDash([]); const seamX=(bars.length-windowStart)/viewLen*W; if(seamX>=0&&seamX<=W){ctx.strokeStyle='rgba(170,102,255,0.8)'; ctx.setLineDash([2,3]); ctx.beginPath(); ctx.moveTo(seamX,10); ctx.lineTo(seamX,10+plotH); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle='#cc88ff'; ctx.font='10px monospace'; ctx.textAlign='left'; ctx.fillText('-> forward',Math.min(seamX+4,W-70),20)}; const endPrice=projPath[projPath.length-1].price; const label=((meta.kind||'arc')+' '+(S.projection.trigger||'')+' -> '+endPrice).trim(); ctx.font='11px monospace'; const tw=ctx.measureText(label).width+12; let lx=lastX+6; if(lx+tw>W) lx=W-tw-2; let ly=y(parseFloat(endPrice))-18; if(ly<12) ly=12; ctx.fillStyle='rgba(20,10,40,0.9)'; ctx.fillRect(lx,ly,tw,16); ctx.fillStyle='#cc88ff'; ctx.textAlign='left'; ctx.fillText(label,lx+6,ly+12)}; if(cross.x!=null){ctx.strokeStyle='#6688aa'; ctx.setLineDash([3,3]); ctx.beginPath(); ctx.moveTo(cross.x,0); ctx.lineTo(cross.x,H); ctx.moveTo(0,cross.y); ctx.lineTo(W,cross.y); ctx.stroke(); ctx.setLineDash([])}}
 function drawSubPanels(){const stack=document.getElementById('subPanelStack'); stack.innerHTML=''; subPanels.forEach(name=>{const div=document.createElement('div'); div.className='panel'; div.innerHTML='<b>'+name+'</b> <button onclick="subPanels=subPanels.filter(x=>x!==\\''+name+'\\');render()">Remove</button><canvas width=900 height=90></canvas>'; stack.appendChild(div); const cv=div.querySelector('canvas'); const ctx=cv.getContext('2d'); const series=(S.indicators||{})[name]||[]; if(!series.length) return; const mn=Math.min.apply(null,series), mx=Math.max.apply(null,series)||mn+1; ctx.strokeStyle='#44ffcc'; ctx.beginPath(); series.forEach((v,i)=>{const xx=i/Math.max(series.length-1,1)*cv.width; const yy=10+(mx-v)/(mx-mn)*70; if(i===0) ctx.moveTo(xx,yy); else ctx.lineTo(xx,yy)}); ctx.stroke()})}
-document.getElementById('chartCanvas').addEventListener('mousemove',e=>{const r=e.target.getBoundingClientRect(); cross.x=(e.clientX-r.left)/r.width*900; cross.y=(e.clientY-r.top)/r.height*320; const bars=_aggCache||aggregate(S?S.ohlcv||[]:[],TF); const idx=Math.floor(cross.x/900*bars.length); const b=bars[idx]; document.getElementById('crosshairReadout').textContent=b?('OHLC: '+b.open+' / '+b.high+' / '+b.low+' / '+b.close+'  Vol: '+b.volume):'Hover chart'; drawChart()});
-let _fetchInFlight=false; async function fetchState(){if(_fetchInFlight) return; _fetchInFlight=true; try{const s=await api('api/state'); if(s.error){setConn('server: '+s.error,'warn'); S=s; try{render()}catch(e){drawError(s.error)} return} S=s; if((S.ohlcv||[]).length===0) setConn('connected - 0 bars (feed/seed)','warn'); else setConn('connected - '+(S.ohlcv||[]).length+' bars',''); render()}catch(e){setConn('state fetch failed: '+e,'warn'); drawError(String(e))}finally{_fetchInFlight=false}}
+document.getElementById('chartCanvas').addEventListener('mousemove',e=>{const r=e.target.getBoundingClientRect(); cross.x=(e.clientX-r.left)/r.width*900; cross.y=(e.clientY-r.top)/r.height*320; const bars=_aggCache||aggregate(S?S.ohlcv||[]:[],TF); if(!bars.length) return; const viewLen=Math.max(1,bars.length); const windowStart=-offsetBars; const slot=windowStart+Math.floor(cross.x/900*viewLen); const b=bars[slot]; if(b){document.getElementById('crosshairReadout').textContent='OHLC: '+b.open+' / '+b.high+' / '+b.low+' / '+b.close+'  Vol: '+b.volume} else if(S&&S.projection&&S.projection.path){const k=slot-bars.length; const pt=S.projection.path[k]; document.getElementById('crosshairReadout').textContent=pt?('ARC step '+(k+1)+' price '+pt.price):'Hover chart'} else {document.getElementById('crosshairReadout').textContent='Hover chart'} drawChart()});
+let _fetchInFlight=false; async function fetchState(){if(_fetchInFlight) return; _fetchInFlight=true; try{const s=await api('api/state'); if(s.error){setConn('server: '+s.error,'warn'); S=s; try{render()}catch(e){drawError(s.error)} return} if(s.projection&&s.projection.computed_at){if(_heldProjectionComputedAt===s.projection.computed_at&&_heldProjection){s.projection=_heldProjection} else {_heldProjection=s.projection; _heldProjectionComputedAt=s.projection.computed_at}} S=s; if((S.ohlcv||[]).length===0) setConn('connected - 0 bars (feed/seed)','warn'); else setConn('connected - '+(S.ohlcv||[]).length+' bars',''); render()}catch(e){setConn('state fetch failed: '+e,'warn'); drawError(String(e))}finally{_fetchInFlight=false}}
+syncBbToggleUi(); syncArcToggleUi(); clampOffsetBars();
 fetchState(); setInterval(fetchState,5000);
 </script>
 """
@@ -473,10 +516,6 @@ class _H(BaseHTTPRequestHandler):
             return False
         return hmac.compare_digest(tok, DASHBOARD_TOKEN)
     def do_GET(self):
-        # Normalize: Cloud Shell / proxy prefixes (/proxy/8080/...) and
-        # trailing slashes must not 404. The JS uses API_BASE from
-        # location.pathname, so a preview at /proxy/8080/ fetches
-        # /proxy/8080/api/state - strip that prefix here.
         raw_path = self.path.split("?")[0]
         path = re.sub(r"^/proxy/\d+", "", raw_path) or "/"
         if len(path) > 1 and path.endswith("/"):
@@ -607,14 +646,13 @@ class _H(BaseHTTPRequestHandler):
         self.send_response(200); self.send_header("Access-Control-Allow-Origin", "*"); self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"); self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Dashboard-Token"); self.end_headers()
 
 def start(engine, port=8080, controls=False, token=""):
-    global ENGINE, CONTROLS_ENABLED, DASHBOARD_TOKEN, SYMBOL_MAP, SYMBOL
+    global ENGINE, CONTROLS_ENABLED, DASHBOARD_TOKEN, SYMBOL_MAP
     ENGINE = engine
     CONTROLS_ENABLED = bool(controls)
     DASHBOARD_TOKEN = str(token or "")
     try:
         import __main__ as _m
         SYMBOL_MAP = getattr(_m, "SYMBOL_MAP", {}) or {}
-        # No SYMBOL caching. _live_symbol() reads it fresh.
     except Exception:
         pass
     server = ThreadingHTTPServer(("127.0.0.1", int(port)), _H)

@@ -1,3 +1,11 @@
+# Æ Fusion — Single Repo (Fixed B) — main.py
+# Fixed B changes (see B-fixed.md §5, §10): H/L-gated _signal (no NEUTRAL
+# records/toasts/counts); inverted signal/execution alert calls removed and
+# the alert methods deleted; dead alert-delivery flag and dead IndicatorState
+# removed; indicator null contract via _iA_computed_cols (get_indicator_series
+# + /indicators action return None for columns _normalize never computed);
+# PUSH_DEDUP_WINDOW_MS default 800. Everything else is unchanged from the
+# uploaded main.py.
 # main.py - UPDATED: console-disconnect fix (output-only)
 #  - LOG_LEVEL env controls console verbosity (default INFO)
 #  - Console INFO suppressed during 200-bar history replay (ring /log still keeps all records)
@@ -388,6 +396,18 @@ def _cs_exec(event: str) -> str:
         return _EXEC_CS_MAP[event]
     return "ℰ_" + str(event)
 
+# AUDIT DECISION (Sin/Sine, FF Family (c)): the "sin"/"sine" entries
+# below are RESERVED forward-compatible CS glyphs — they are
+# deliberately NOT emitted in Fixed B. Rationale: _on_goe/_on_toe
+# already emit the single signal toast for the event (Fixed B push
+# rule: one toast per signal event, no second alert toast for the
+# same event), and the FF Sin.-vs-Sine. distinction is preserved in
+# this port as the "Sig." vs "Sign." log lines in _on_goe/_on_toe.
+# The FF's OnGaurd(-1) edge-case Sin/Sine block was therefore not
+# ported as a second toast producer. The formatter branch, CS map,
+# and dedup key keep sin/sine working if a future spec decision ever
+# re-enables them as producers — do not delete them as "dead code"
+# without that decision.
 _ALERT_CS_MAP: Dict[str, str] = {
     "long": "𝒮_Long",
     "short": "𝒮_Short",
@@ -690,7 +710,7 @@ PUSH_ON_FVG: bool = os.getenv("PUSH_ON_FVG", "1").strip() in ("1", "true", "yes"
 
 PUSH_ON_CLOSE: bool = os.getenv("PUSH_ON_CLOSE", "1").strip() in ("1", "true", "yes")
 
-PUSH_DEDUP_WINDOW_MS: int = int(os.getenv("PUSH_DEDUP_WINDOW_MS", "5000"))
+PUSH_DEDUP_WINDOW_MS: int = int(os.getenv("PUSH_DEDUP_WINDOW_MS", "800"))  # B-fixed: was 5000
 
 SYMBOL: str = os.getenv("SYMBOL", "BTC-USD").strip() or "BTC-USD"
 
@@ -1056,7 +1076,10 @@ def _crypto_fallback(sym: str) -> List[str]:
 SYMBOL_FALLBACKS: Dict[str, List[str]] = {}
 
 for _sym in SYMBOL_MAP:
-    if _sym.endswith("-USD") and _sym != "USDT-USD" and _sym != "USDC-USD":
+    # FIX (USDT routing): no USDT/USDC exclusion. USDT-USD now gets
+    # ["USDT-USD", "USDTUSD=X"] like BTC-USD gets ["BTC-USD", "BTCUSD=X"],
+    # so the symbol-chain fallback can advance to the Yahoo ticker.
+    if _sym.endswith("-USD"):
         SYMBOL_FALLBACKS[_sym] = _crypto_fallback(_sym)
     else:
         SYMBOL_FALLBACKS[_sym] = [_sym]
@@ -1121,7 +1144,10 @@ def _fetch_kraken(symbol, kind, interval="1m", limit="200"):
 
 def _fetch_binance(symbol, kind, interval="1m", limit="200"):
     base = symbol[:-4] if symbol.endswith("-USD") else symbol
-    s = base + "USDT"
+    # FIX (USDT routing): USDTUSDT / USDCUSDT do not exist on Binance.
+    # Binance lists USDTUSD / USDCUSD, so quote stablecoins in USD directly.
+    # Every other base still uses <BASE>USDT (BTCUSDT, ETHUSDT, ...).
+    s = base + "USD" if base in ("USDT", "USDC") else base + "USDT"
     if kind in ("price", "volume"):
         d = _http_json(f"https://api.binance.com/api/v3/ticker/24hr?symbol={s}")
         c = float(d["lastPrice"]); vol = float(d["volume"])
@@ -1137,7 +1163,9 @@ def _fetch_binance(symbol, kind, interval="1m", limit="200"):
 
 def _fetch_coingecko(symbol, kind, interval="1m", limit="200"):
     base = (symbol[:-4] if symbol.endswith("-USD") else symbol).lower()
-    gecko = {"btc": "bitcoin", "eth": "ethereum", "sol": "solana", "xrp": "ripple", "ada": "cardano", "doge": "dogecoin", "ltc": "litecoin", "link": "chainlink", "dot": "polkadot", "avax": "avalanche-2", "matic": "matic-network", "uni": "uniswap", "atom": "cosmos", "near": "near", "etc": "ethereum-classic", "xlm": "stellar", "hbar": "hedera-hashgraph"}.get(base, base)
+    # FIX (USDT routing): CoinGecko ids are "tether" / "usd-coin", not "usdt" / "usdc".
+    # Without this, CoinGecko for USDT-USD queried ids=usdt and always failed.
+    gecko = {"btc": "bitcoin", "eth": "ethereum", "sol": "solana", "xrp": "ripple", "ada": "cardano", "doge": "dogecoin", "ltc": "litecoin", "link": "chainlink", "dot": "polkadot", "avax": "avalanche-2", "matic": "matic-network", "uni": "uniswap", "atom": "cosmos", "near": "near", "etc": "ethereum-classic", "xlm": "stellar", "hbar": "hedera-hashgraph", "usdt": "tether", "usdc": "usd-coin", "dai": "dai"}.get(base, base)
     if kind in ("price", "volume"):
         d = _http_json(f"https://api.coingecko.com/api/v3/simple/price?ids={gecko}&vs_currencies=usd&include_24hr_vol=true")
         e = d.get(gecko) or {}
@@ -1205,7 +1233,12 @@ def _fetch_yahoo(symbol, kind, interval="1m", limit="200"):
     if kind == "intraday": return {"symbol": symbol, **bars[-1], "provider": "yahoo"}
     return bars[-int(limit or 200):]
 
-def _is_crypto(symbol): return symbol.endswith("-USD") and not symbol.startswith("USDT")
+def _is_crypto(symbol):
+    # FIX (USDT routing): USDT-USD / USDC-USD ARE crypto. The old
+    # `not startswith("USDT")` guard sent USDT-USD to Stooq/Yahoo and
+    # never tried Kraken/Binance/CoinGecko. Kraken lists USDTUSD and
+    # USDCUSD, so the crypto chain works for stablecoins too.
+    return symbol.endswith("-USD")
 
 def _is_futures(symbol): return symbol.endswith("=F")
 
@@ -1389,8 +1422,9 @@ def _format_push_message(kind: str, payload: Dict[str, Any]) -> Optional[str]:
     if kind == "close" and not PUSH_ON_CLOSE:
         return None
     # C-A2: alerts are signal-class events (they fire on the same signal
-    # path as the Long/Short/Sin./Sine. Alerts in the FF's OnTick), so
-    # they reuse the PUSH_ON_SIGNAL gate.
+    # path as the Long/Short Alerts in the FF's OnTick), so they reuse
+    # the PUSH_ON_SIGNAL gate. Sin/Sine are NOT emitted in Fixed B
+    # (see the AUDIT DECISION note on _ALERT_CS_MAP).
     if kind == "alert" and not PUSH_ON_SIGNAL:
         return None
     if kind == "signal":
@@ -1442,6 +1476,27 @@ def _format_push_message(kind: str, payload: Dict[str, Any]) -> Optional[str]:
             f"*Price:* `{_md_escape(payload.get('price'))}`\n"
             f"*Idx:* {_md_escape(payload.get('idx', '—'))}\n"
             f"*Execution:* SIMULATED\n"
+            f"💎 Natalia Tanyatia"
+        )
+    if kind == "close":
+        # AUDIT FIX 3: this branch did not exist. The gate above
+        # (PUSH_ON_CLOSE) ran, but the formatter then fell through to
+        # `return None`, so a close toast could never produce a push.
+        # Producer is the manual close_order() below — the single
+        # user-initiated close event. Engine _A()/_B() closes keep
+        # their execution toasts (A/B events) and do NOT also emit
+        # a close toast for the same close.
+        ticket = payload.get("ticket", -1)
+        ticket_str = f"#{ticket}" if ticket != -1 else "all"
+        closed = payload.get("closed", [])
+        closed_str = ", ".join(f"#{t}" for t in closed) if closed else "—"
+        return (
+            f"✂️ *ÆEA Close*\n"
+            f"*Ticket:* {_md_escape(ticket_str)}\n"
+            f"*Closed:* {_md_escape(closed_str)}\n"
+            f"*Price:* `{_md_escape(payload.get('price'))}`\n"
+            f"*Tick:* {_md_escape(payload.get('tick', '—'))}\n"
+            f"*Execution:* SIMULATED - no broker, no real fill\n"
             f"💎 Natalia Tanyatia"
         )
     if kind == "alert":
@@ -1601,23 +1656,9 @@ class PriceData:
     def spread(self) -> Decimal:
         return self.ask - self.bid
 
-@dataclass
-class IndicatorState:
-    adx: Decimal = Decimal('50.0')
-    stochastic: Decimal = Decimal('50.0')
-    rvi: Decimal = Decimal('50.0')
-    ac: Decimal = Decimal('50.0')
-    force: Decimal = Decimal('50.0')
-    obv: Decimal = Decimal('50.0')
-    ad: Decimal = Decimal('50.0')
-    mfi: Decimal = Decimal('50.0')
-    momentum: Decimal = Decimal('50.0')
-    dem: Decimal = Decimal('50.0')
-    wpr: Decimal = Decimal('50.0')
-    cci: Decimal = Decimal('50.0')
-    rsi: Decimal = Decimal('50.0')
-    ihk_kijun: Decimal = Decimal('50.0')
-    ihk_tenkan: Decimal = Decimal('50.0')
+# B-fixed: dead IndicatorState dataclass removed (defined, never instantiated).
+# The operative matrices are AEI_CoreState.iA/cA/kA/lA; see the null contract
+# on get_indicator_series / _iA_at.
 
 @dataclass
 class Order:
@@ -1989,7 +2030,12 @@ class AEEA_Engine:
         self._com_price_frozen: Decimal = COMMISSION * (self._point_size if self._point_size > Decimal('0.0') else Decimal('0.00001'))
         self.orders: List[Order] = []
         self._next_ticket: int = 1
-        self._alert_delivery_enabled: bool = True
+        # B-fixed: dead alert-delivery flag deleted (was True, never toggled).
+        # Computed-column tracking for the indicator null contract (B-fixed §5.3):
+        # _normalize() adds each column it actually computes; columns never
+        # visited stay uncomputed and read as None via _iA_at /
+        # get_indicator_series, never as a placeholder 50.0.
+        self._iA_computed_cols: set = set()
         self._last_telegram_toast_seq: int = 0
         self._last_dispatch_event: str = ""
         self._last_comment_line: str = ""
@@ -2043,6 +2089,8 @@ class AEEA_Engine:
             st.iA[i] = [Decimal('0.0')] * size
             st.kA[i] = [Decimal('0.0')] * size
             st.lA[i] = [Decimal('0.0')] * size
+        # B-fixed: matrix reset also clears computed-column tracking.
+        self._iA_computed_cols = set()
         st.IHKk = []
         st.IHKt = []
         st.RSI = []
@@ -2200,6 +2248,8 @@ class AEEA_Engine:
             return
         if col_i >= len(st.iA[0]) or col_i >= len(st.cA[0]):
             return
+        # B-fixed: this column is now computed by _normalize().
+        self._iA_computed_cols.add(col_i)
         end = len(self.ohlcv_history)
         window = self.ohlcv_history[end - (j + 1):end]
         close_prices = [d["close"] for d in window]
@@ -4013,24 +4063,30 @@ class AEEA_Engine:
         st = self.state
         if st.price <= Decimal('0.0'):
             return
+        m_local = st.authoritative_m
+        n_local = st.authoritative_n
+        self._last_kronecker_bar = st.authoritative_h if st.authoritative_h >= 0 else st.h
+        # B-fixed (P0, B-fixed §5.1): H/L gate. Below the gate there is no
+        # signal — nothing is recorded, toasted, or counted, and there is
+        # no NEUTRAL branch. _last_kronecker_bar above still tracks the
+        # Kronecker evaluation; it is diagnostics, not a signal count.
+        # AUDIT FIX 4: gate is checked BEFORE any live-signal mutation.
+        # Previously _signal assigned st.signal / count / toll / tally
+        # and then returned below the gate, leaving a live st.signal set
+        # to the current price with no record — and since _on_goe/_on_toe
+        # early-return while st.signal != 0, that stranded signal blocked
+        # further Goe/Toe evaluation until dispatch cleared it.
+        if not (m_local >= 12 or n_local >= 12):
+            return
         st.ab = not st.ba
         st.count = 0
         st.toll = 0
         st.tally = " "
         st.signal = st.price
-
-        m_local = st.authoritative_m
-        n_local = st.authoritative_n
-        self._last_kronecker_bar = st.authoritative_h if st.authoritative_h >= 0 else st.h
         self._imbalance_fire_count += 1
         self._last_signal_time = datetime.now()
 
-        if m_local >= 12:
-            signal_type = "BUY"
-        elif n_local >= 12:
-            signal_type = "SELL"
-        else:
-            signal_type = "NEUTRAL"
+        signal_type = "BUY" if m_local >= 12 else "SELL"
 
         regime_idx = st.h - (st.y + 1)
         regime = st.Regime[regime_idx] if 0 <= regime_idx < len(st.Regime) else "Unknown"
@@ -4068,8 +4124,10 @@ class AEEA_Engine:
             "tick": int(st.tick),
             "source": signal_record["source"],
         })
-        if not PUSH_ON_SIGNAL:
-            self._send_signal_alert()
+        # B-fixed: no second alert toast. One signal event -> exactly one
+        # "signal" toast (emitted above via _emit_toast). The old inverted
+        # signal-alert call is deleted, and the signal-alert method itself
+        # is deleted below.
 
     def _on_gaurd(self, inp: int) -> bool:
         """Port of ÆEA.mq4 OnGaurd(inp).
@@ -4439,13 +4497,18 @@ class AEEA_Engine:
             st.bL = price_str
             logger.info(f"▲ Top(): Blue FVG line at {price_str}, FVG={st.FVG}, idx={anchor_idx}")
             created = True
-        _emit_toast("fvg", {
-            "action": "commit" if created else "duplicate",
-            "type": "top",
-            "price": price_str,
-            "idx": int(len(st.BL) - 1) if created else int(st.FVG),
-            "tick": int(st.tick),
-        })
+        # AUDIT FIX 1: honour emit_toast. The anchor commit above is
+        # unconditional (state); only the toast is gated. Dispatch
+        # subblocks call _Top(emit_toast=False) because they already
+        # emitted their execution toast for the same event.
+        if emit_toast:
+            _emit_toast("fvg", {
+                "action": "commit" if created else "duplicate",
+                "type": "top",
+                "price": price_str,
+                "idx": int(len(st.BL) - 1) if created else int(st.FVG),
+                "tick": int(st.tick),
+            })
 
     def _Bott(self, emit_toast: bool = True) -> None:
         st = self.state
@@ -4460,13 +4523,15 @@ class AEEA_Engine:
             st.bL = price_str
             logger.info(f"▼ Bott(): Red FVG line at {price_str}, FVG={st.FVG}, idx={anchor_idx}")
             created = True
-        _emit_toast("fvg", {
-            "action": "commit" if created else "duplicate",
-            "type": "bott",
-            "price": price_str,
-            "idx": int(len(st.BL) - 1) if created else int(st.FVG),
-            "tick": int(st.tick),
-        })
+        # AUDIT FIX 1: honour emit_toast. See _Top above.
+        if emit_toast:
+            _emit_toast("fvg", {
+                "action": "commit" if created else "duplicate",
+                "type": "bott",
+                "price": price_str,
+                "idx": int(len(st.BL) - 1) if created else int(st.FVG),
+                "tick": int(st.tick),
+            })
 
     def _emit_execution_toast(self, event: str, price: Decimal, side: str, ticket: int, reason: str) -> None:
         st = self.state
@@ -4478,8 +4543,9 @@ class AEEA_Engine:
             "reason": reason,
             "tick": int(st.tick),
         })
-        if not PUSH_ON_EXECUTION:
-            self._send_execution_alert(event, price, side, ticket, reason)
+        # B-fixed: no second execution toast. _emit_toast above is the
+        # single execution toast. The old inverted execution-alert call is
+        # deleted, and the execution-alert method itself is deleted below.
 
     def _populate_indicator_matrix(self) -> None:
         with _ENGINE_LOCK:
@@ -5134,13 +5200,14 @@ class AEEA_Engine:
 
         self._on_tick(price_data)
 
-    def _send_signal_alert(self) -> None:
-        if not self._alert_delivery_enabled: return
-        st = self.state
-        _emit_toast("alert", {"sub": "signal", "price": str(st.price), "signal": str(st.signal), "tick": st.tick, "type": "BUY" if st.price > st.signal else "SELL"})
-    def _send_execution_alert(self, event: str, price, side: str, ticket: int, reason: str) -> None:
-        if not self._alert_delivery_enabled: return
-        _emit_toast("execution", {"event": event, "price": str(price), "side": side, "ticket": ticket, "reason": reason, "tick": self.state.tick})
+    # B-fixed: signal-alert and execution-alert methods deleted.
+    # They each enqueued a duplicate toast (an "alert" toast / a second
+    # "execution" toast) for an event that already had its single toast,
+    # derived the alert direction from price vs signal instead of the
+    # signal type, and gated on the dead alert-delivery flag. Single
+    # toast path: _emit_toast("signal", ...) in _signal,
+    # _emit_toast("execution", ...) in _emit_execution_toast. Push gating
+    # lives in _format_push_message.
 
     def get_signal_status(self) -> Dict[str, Any]:
         st = self.state
@@ -5267,7 +5334,23 @@ class AEEA_Engine:
             })
         return out
 
-    def get_indicator_series(self, name: str, count: int = 80) -> List[float]:
+    def _iA_at(self, row_idx: int, col_idx: int) -> Optional[float]:
+        # B-fixed (§5.3): indicator null contract. A cell reads as a number
+        # only if _normalize() actually computed its column; otherwise None.
+        # This is what keeps a fresh engine from reporting placeholder 50.0
+        # readings, and keeps genuine 50.0 readings distinguishable from
+        # "not yet computed" (the latter is None, the former is 50.0).
+        try:
+            if col_idx not in self._iA_computed_cols:
+                return None
+            row = self.state.iA[row_idx]
+            if not (0 <= col_idx < len(row)):
+                return None
+            return float(row[col_idx])
+        except Exception:
+            return None
+
+    def get_indicator_series(self, name: str, count: int = 80) -> List[Optional[float]]:
         st = self.state
         idx = INDICATOR_NAMES.index(name) if name in INDICATOR_NAMES else -1
         if idx < 0:
@@ -5281,7 +5364,14 @@ class AEEA_Engine:
                 return [float(v) for v in st.StdDev[-count:]]
             return []
         row = st.iA[idx] if idx < len(st.iA) else []
-        return [float(v) for v in row[-count:]]
+        # B-fixed: map the returned slice back to absolute columns so each
+        # element can be checked against _iA_computed_cols.
+        start = max(0, len(row) - count)
+        out: List[Optional[float]] = []
+        for i, v in enumerate(row[start:]):
+            col = start + i
+            out.append(float(v) if col in self._iA_computed_cols else None)
+        return out
 
     def place_order(self, side: str, lot: Decimal, sl: Decimal, tp: Decimal) -> Dict[str, Any]:
         st = self.state
@@ -5346,7 +5436,16 @@ class AEEA_Engine:
                     break
         logger.info(f"📝 close_order: closed={closed}")
         if closed:
-            self._emit_execution_toast("ManualClose", st.price, "CLOSE", closed[0] if len(closed) == 1 else -1, "manual")
+            # AUDIT FIX 3: manual close is the ONE producer of kind
+            # "close", gated by PUSH_ON_CLOSE in _format_push_message.
+            # It replaces the old execution "ManualClose" toast so a
+            # manual close produces exactly one toast, of kind close.
+            _emit_toast("close", {
+                "ticket": int(closed[0]) if len(closed) == 1 else -1,
+                "closed": [int(t) for t in closed],
+                "price": str(st.price),
+                "tick": int(st.tick),
+            })
         return {"ok": True, "closed": closed}
 
     def list_orders(self) -> List[Dict[str, Any]]:
@@ -5997,13 +6096,11 @@ def _execute_control(action: str, params: Optional[Dict[str, Any]] = None, sourc
             # current Z column of iA.
             st = eng.state
             idx = st.Z - (st.y + 1)
+            # B-fixed (§5.3): values are numbers for computed columns,
+            # None for uncomputed ones — never a placeholder 50.0.
             values = []
             for i in range(13):
-                try:
-                    row = st.iA[i]
-                    values.append(float(row[idx]) if 0 <= idx < len(row) else 50.0)
-                except Exception:
-                    values.append(50.0)
+                values.append(eng._iA_at(i, idx))
             return {"ok": True, "values": values, "names": list(INDICATOR_NAMES_CS),
                     "iATR": float(st.iATR), "iStdDev": float(st.iStdDev),
                     "iIHKk": float(st.iIHKk), "iIHKt": float(st.iIHKt), "simulated": True}
@@ -6247,7 +6344,13 @@ def _bot_format_result(action: str, out: Dict[str, Any]) -> str:
         names = out.get("names") or []
         values = out.get("values") or []
         for i, name in enumerate(names):
-            val = float(values[i]) if i < len(values) else 50.0
+            # B-fixed (§5.3): None means "not yet computed" — show WAITING,
+            # never a placeholder 50.0 bar.
+            raw = values[i] if i < len(values) else None
+            if raw is None:
+                lines.append(f"`{name:8}`    —   (WAITING)")
+                continue
+            val = float(raw)
             bar_len = min(max(int(val) // 10, 0), 10)
             bar = "█" * bar_len + "░" * (10 - bar_len)
             lines.append(f"`{name:8}` {val:6.1f} ({bar})")

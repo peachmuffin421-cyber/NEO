@@ -1,17 +1,3 @@
-# Æ Fusion — Single Repo (Fixed B) — dashboard.py
-# AUDIT FIX (File 2): _state() toast projection now carries
-# "ticket" / "closed" / "idx", so the kind="close" toast added in
-# main.py (File 1) survives /api/state with its ticket intact
-# instead of arriving ticket-less. toastStack renders a
-# human-readable label per toast kind (close included); the raw
-# JSON is kept as detail underneath.
-# Fixed B changes (see B-fixed.md §7, Appendix): remove the POST /orders
-# alias (POST /order is singular only; POST /orders -> 404 not_found);
-# add DELETE /orders (closes all open orders) and DELETE /fvg/<id>
-# (removes the single anchor at merged-list index <id>); keep 404 for
-# unknown routes (there is no 405 anywhere); keep 200 + {"error"} for
-# domain / validation errors; document the read-vs-write auth asymmetry
-# in a comment. Everything else is unchanged from the uploaded dashboard.py.
 # ============================================================
 # UPDATED VERSION - dashboard.py - BB family + Arc-Length restored
 # Fix 1 (kept): JS \' escapes that Python's """ string was eating.
@@ -63,23 +49,10 @@ Binds 127.0.0.1 only. View via Cloud Shell Web Preview.
   Actions: symbol, pause, resume, projection, test_push, order, close, orders, settings, apply_settings, status.
 - Original TWA compat: GET /toasts /signals /ohlcv /fvg /indicators /regime-map /miniapp-state /log /status /orders /settings /projection /diagnostics
 - Controls opt-in: ENABLE_DASHBOARD_CONTROLS=1 + DASHBOARD_TOKEN. Without both, POST /api/control returns 403.
-- Fixed B (B-fixed \u00a77.1, read-vs-write auth asymmetry, intentional and stated
-  here, not hidden): GET reads are unauthenticated by design - the server binds
-  127.0.0.1 only. Writes (POST / DELETE control endpoints) require
-  ENABLE_DASHBOARD_CONTROLS=1 AND a matching DASHBOARD_TOKEN (body `token` or
-  `X-Dashboard-Token` header, hmac.compare_digest); failure -> 403
-  {"error": "controls_disabled_or_bad_token"}. POST /handshake is the only write
-  that does NOT use DASHBOARD_TOKEN (it verifies Telegram initData instead).
-- Fixed B routes: POST /order is singular only - POST /orders -> 404 not_found.
-  DELETE /orders closes all open orders. DELETE /fvg/<id> removes the single
-  anchor at merged-list index <id> (GET /fvg order: engine anchors, then
-  manual); unknown id -> 404 {"error": "fvg_not_found"}. Unknown routes ->
-  404 {"error": "not_found"}. There is no 405 anywhere. Domain / validation
-  errors are 200 + {"error"}, never 500.
 Direct to server in this session. No Telegram WebApp script, no external backend.
 Execution is SIMULATED everywhere: no broker, no MT4 OrderSend, instant fill at last price.
 """
-import hashlib, hmac, json, os, re, threading, time, urllib.parse
+import json, re, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime
 from decimal import Decimal
@@ -140,70 +113,6 @@ def _main_module():
         return m
     except Exception:
         return None
-
-def _bot_token_for_handshake():
-    """Bot token for initData verification. Lives in main.py memory only,
-    never in dashboard.py / disk. Returns "" when not configured."""
-    m = _main_module()
-    for attr in ("_ACTIVE_TOKEN", "TELEGRAM_BOT_TOKEN_ENV"):
-        try:
-            v = getattr(m, attr, "") if m is not None else ""
-            if v:
-                return str(v).strip()
-        except Exception:
-            pass
-    try:
-        v = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-        if v:
-            return v
-    except Exception:
-        pass
-    return ""
-
-def _verify_telegram_init_data(init_data, bot_token, max_age_s=86400):
-    """Verify Telegram WebApp initData (core.telegram.org/bots/webapps).
-
-    initData is a URL-encoded query string: query_id=...&user={...}&
-    auth_date=...&hash=...  data_check_string is the other fields sorted
-    by key, joined by "\n" as `key=value`. secret = HMAC-SHA256(key=
-    b"WebAppData", msg=bot_token). expected = HMAC-SHA256(secret,
-    data_check_string).hexdigest().
-
-    Returns (user_dict_or_None, error_or_None). Never trusts user_id /
-    username from the request body: the only trusted identity is the
-    `user` field inside the signed initData.
-    """
-    if not init_data or not isinstance(init_data, str):
-        return None, "initData_missing"
-    if not bot_token:
-        return None, "bot_token_not_configured"
-    try:
-        params = dict(urllib.parse.parse_qsl(init_data, keep_blank_values=True))
-    except Exception:
-        return None, "initData_unparseable"
-    recv_hash = params.pop("hash", None)
-    if not recv_hash:
-        return None, "hash_missing"
-    try:
-        auth_date = int(params.get("auth_date", "0") or 0)
-    except Exception:
-        return None, "auth_date_invalid"
-    if auth_date <= 0:
-        return None, "auth_date_missing"
-    if abs(int(time.time()) - auth_date) > max_age_s:
-        return None, "auth_date_expired"
-    data_check_string = "\n".join(f"{k}={params[k]}" for k in sorted(params.keys()))
-    secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
-    expected = hmac.new(secret, data_check_string.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, recv_hash):
-        return None, "hash_mismatch"
-    try:
-        user = json.loads(params.get("user", "") or "{}")
-    except Exception:
-        return None, "user_invalid"
-    if not isinstance(user, dict) or "id" not in user:
-        return None, "user_missing"
-    return user, None
 
 def _bot_log_list():
     m = _main_module()
@@ -286,44 +195,6 @@ def _fvg_list():
         out.append(dict(f))
     return out
 
-def _delete_fvg_at(idx):
-    """Delete the FVG anchor at merged-list index ``idx`` (B-fixed \u00a77.4).
-
-    ``idx`` is the position in the list ``GET /fvg`` returns (engine anchors
-    first, then manual anchors) - NOT the per-anchor stored ``"idx"`` field,
-    which for manual anchors is its position in MANUAL_FVG at insertion time
-    and can differ from the merged position when engine anchors exist.
-    Engine anchors are removed the same way engine maintenance removes them
-    (``BL.pop`` + ``BL_type.pop`` + ``FVG -= 1``); manual anchors are removed
-    from MANUAL_FVG. Returns the removed entry, or ``None`` when ``idx`` is
-    out of range.
-    """
-    try:
-        n_engine = 0
-        if ENGINE is not None:
-            n_engine = len(list(getattr(ENGINE.state, "BL", []) or []))
-        if idx < 0:
-            return None
-        if idx < n_engine:
-            st = ENGINE.state
-            price = st.BL[idx]
-            typ = st.BL_type[idx] if idx < len(getattr(st, "BL_type", [])) else "top"
-            st.BL.pop(idx)
-            if idx < len(st.BL_type):
-                st.BL_type.pop(idx)
-            try:
-                st.FVG -= 1
-            except Exception:
-                pass
-            return {"price": str(price), "type": str(typ), "source": "engine", "idx": idx}
-        manual_pos = idx - n_engine
-        if 0 <= manual_pos < len(MANUAL_FVG):
-            return MANUAL_FVG.pop(manual_pos)
-        return None
-    except Exception:
-        return None
-
-
 def _ohlcv_list(limit=200):
     out = []
     try:
@@ -370,13 +241,7 @@ def _state():
     except Exception: pass
     toasts = _toast_list()
     for t in toasts[-20:]:
-        # AUDIT FIX (File 2): carry "ticket" / "closed" / "idx".
-        # Previously a close toast (kind="close", ticket + closed
-        # list) was projected here without those fields, so the
-        # dashboard showed the close with no ticket. Same for the
-        # FVG toast's idx. /toasts already returns full dicts;
-        # only this /api/state projection was lossy.
-        try: recent.append({"kind": t.get("kind", ""), "tick": t.get("tick", ""), "price": str(t.get("price", "")), "event": t.get("event", ""), "reason": t.get("reason", ""), "sub": t.get("sub", ""), "type": t.get("type", ""), "action": t.get("action", ""), "seq": t.get("seq", ""), "ticket": t.get("ticket", ""), "closed": t.get("closed", ""), "idx": t.get("idx", "")})
+        try: recent.append({"kind": t.get("kind", ""), "tick": t.get("tick", ""), "price": str(t.get("price", "")), "event": t.get("event", ""), "reason": t.get("reason", ""), "sub": t.get("sub", ""), "type": t.get("type", ""), "action": t.get("action", ""), "seq": t.get("seq", "")})
         except Exception: pass
     def _fseries(attr):
         try: return [float(x) for x in list(getattr(st, attr, []) or [])]
@@ -641,8 +506,7 @@ function bbToBigFixed(x){if(!isFinite(x)) return 0n; const s=Number(x).toFixed(1
 function bbFromBigFixed(bi){return Number(bi)/1e12}
 function invalidateBbCache(){_bbCache=null; _bbCacheBarsRef=null; _bbCacheLastTs=''; _bbCacheLastClose=NaN}
 function computeBollingerFamily(bars){if(!bars||bars.length<BB_MAX_PERIOD+1) return null; const n=bars.length; const lastBar=bars[n-1]; if(_bbCache&&_bbCacheBarsRef===bars&&_bbCacheLastTs===(lastBar.timestamp||'')&&_bbCacheLastClose===lastBar.close) return _bbCache; const closesBig=new Array(n); for(let i=0;i<n;i++) closesBig[i]=bbToBigFixed(bars[i].close); const upper=[]; const lower=[]; const upperColors=[]; const lowerColors=[]; for(let p=BB_MIN_PERIOD;p<=BB_MAX_PERIOD;p++){const up=new Array(n).fill(NaN); const lo=new Array(n).fill(NaN); const pBig=BigInt(p); for(let i=p-1;i<n;i++){let sum=0n; for(let k=i-p+1;k<=i;k++) sum+=closesBig[k]; const meanBig=sum/pBig; let vsum=0n; for(let k=i-p+1;k<=i;k++){const d=closesBig[k]-meanBig; vsum+=d*d} const varianceBig=vsum/(pBig*BB_SCALE); const variance=bbFromBigFixed(varianceBig); const sd=Math.sqrt(variance); const mean=bbFromBigFixed(meanBig); up[i]=mean+2*sd; lo[i]=mean-2*sd} upper.push(up); lower.push(lo); const t=(p-BB_MIN_PERIOD)/(BB_MAX_PERIOD-BB_MIN_PERIOD); const a=0.06+(0.28-0.06)*t; upperColors.push('rgba(0,255,136,'+a.toFixed(3)+')'); lowerColors.push('rgba(255,255,255,'+a.toFixed(3)+')')} _bbCache={upper,lower,upperColors,lowerColors,periods:58}; _bbCacheBarsRef=bars; _bbCacheLastTs=lastBar.timestamp||''; _bbCacheLastClose=lastBar.close; return _bbCache}
-function render(){if(!S) return; try{_renderBody()}catch(e){try{setConn('render: '+e,'warn')}catch(_){} console.warn('render body failed, still drawing chart',e)} try{drawChart()}catch(e){try{drawError(String(e))}catch(_){}} try{drawSubPanels()}catch(e){console.warn('subpanels failed',e)} return}function toastLabel(t){if(!t) return ''; if(t.kind==='close'){var cl=Array.isArray(t.closed)?t.closed.map(function(x){return '#'+x}).join(', '):''; return '✂️ Close '+(t.ticket!==-1&&t.ticket!==''&&t.ticket!=null?'#'+t.ticket:'all')+' — closed '+(cl||'—')+' @ '+t.price} if(t.kind==='execution'){return '⚡ '+(t.event||'EXEC')+' '+(t.side||'')+' '+(t.ticket!==-1&&t.ticket!==''&&t.ticket!=null?'#'+t.ticket:'')+' @ '+t.price} if(t.kind==='signal'){return '🎯 '+(t.type||'')+' @ '+t.price} if(t.kind==='fvg'){return '📐 FVG '+(t.action||'')+' '+(t.type||'')+' @ '+t.price+' idx '+(t.idx!==''&&t.idx!=null?t.idx:'')} if(t.kind==='alert'){return '🔔 '+(t.sub||'alert')+' @ '+t.price} return (t.kind||'toast')}
-function _renderBody(){if(!S) return; document.getElementById('symLabel').textContent=S.symbol||'?'; const cards=[['Symbol',S.symbol],['Price',S.price],['Regime',S.regime],['Tick',S.tick],['m / n',(S.m_count)+' / '+(S.n_count)+' @ h='+(S.h||'-')],['Signal',S.signal],['Provider',S.provider],['Bars',S.ohlcv_count!=null?S.ohlcv_count:S.bars],['Signals',S.signals],['Open simulated orders',(S.orders||[]).length],['Paused',S.paused?'YES':'no'],['Controls',S.controls?'on':'off']]; document.getElementById('cards').innerHTML=cards.map(c=>'<div class=card><div class=k>'+c[0]+'</div><div class=v>'+esc(c[1])+'</div></div>').join(''); const sel=document.getElementById('symSelect'); if(sel.options.length===0){sel.innerHTML=(S.symbols||[]).slice(0,200).map(s=>'<option>'+s+'</option>').join('')}; document.getElementById('chartHeader').textContent=(S.symbol||'')+'  |  Regime: '+(S.regime||'')+'  |  m/n: '+(S.m_count)+' / '+(S.n_count)+'  |  Signal: '+(S.signal||''); document.getElementById('gridBody').innerHTML=(S.ohlcv||[]).slice(-60).reverse().map(b=>'<tr><td>'+esc(b.timestamp)+'</td><td>'+b.open+'</td><td>'+b.high+'</td><td>'+b.low+'</td><td>'+b.close+'</td><td>'+b.volume+'</td></tr>').join(''); document.getElementById('regimeBody').innerHTML=(S.regime_map||[]).slice(-40).map(r=>'<tr><td>'+r.index+'</td><td>'+esc(r.regime)+'</td><td>'+(r.k?'Y':'')+'</td><td>'+(r.l?'Y':'')+'</td><td>'+r.premium+'</td><td>'+r.discount+'</td><td>'+r.hh+'</td><td>'+r.ll+'</td></tr>').join(''); document.getElementById('ordersBody').innerHTML=(S.orders||[]).map(o=>'<tr><td>#'+o.ticket+'</td><td>'+o.side+'</td><td>'+o.entry+'</td><td>'+o.sl+'</td><td>'+o.tp+'</td><td>'+o.lot+'</td><td>'+(o.pnl==null?'':o.pnl)+'</td><td><button onclick="ctl(\\'close\\',{ticket:'+o.ticket+'})">Close</button></td></tr>').join('')||'<tr><td colspan=8>No open simulated orders</td></tr>'; const proj=S.projection||{}; const meta=proj.meta||{}; const path=proj.path||[]; document.getElementById('projMeta').innerHTML='Kind: '+esc(meta.kind||'-')+'<br>Horizon: '+esc(meta.horizon||path.length)+'<br>Price now: '+esc(proj.current_price||S.price)+'<br>Signal: '+esc(proj.signal_level||'')+'<br>Path end: '+(path.length?esc(path[path.length-1].price):'-')+'<br>Trigger: '+esc(proj.trigger||'')+'<br>Computed: '+esc(proj.computed_at||''); document.getElementById('fvgList').innerHTML=(S.fvg||[]).map(f=>'<div>'+esc(f.type)+' @ '+esc(f.price)+' <span class=small>('+esc(f.source||'')+')</span></div>').join('')||'<div class=small>No FVG lines</div>'; const ss=S.signal_status||{}; document.getElementById('enginePanel').innerHTML='KC: '+ss.KC+' &middot; prime: '+ss.prime+' &middot; dime: '+ss.dime+' &middot; mem: '+ss.mem+' &middot; tag: '+ss.tag+' &middot; invert: '+ss.invert+' &middot; safety: '+ss.safety+'<br>on_track: '+ss.on_track_runs+' &middot; on_stand: '+ss.on_stand_runs+' &middot; trailing: '+(ss.trailing_stop_active?'active '+ss.trailing_stop_price:'-')+'<br>provider: '+esc(S.provider)+' &middot; updated: '+esc(S.updated); document.getElementById('botLog').innerHTML=(S.bot_log||[]).slice(-20).reverse().map(e=>'<div class=small>'+esc(e.ts)+' ['+esc(e.source)+'] '+esc(e.text)+' '+esc(e.result||'')+'</div>').join('')||'<div class=small>No bot relay activity yet. Send /help to the bot.</div>'; document.getElementById('toastStack').innerHTML=(S.recent||[]).slice(-20).reverse().map(t=>'<div class=toast><b>'+esc(toastLabel(t))+'</b><div class=small>'+esc(JSON.stringify(t))+'</div></div>').join('');}
+function render(){if(!S) return; try{_renderBody()}catch(e){try{setConn('render: '+e,'warn')}catch(_){} console.warn('render body failed, still drawing chart',e)} try{drawChart()}catch(e){try{drawError(String(e))}catch(_){}} try{drawSubPanels()}catch(e){console.warn('subpanels failed',e)} return}function _renderBody(){if(!S) return; document.getElementById('symLabel').textContent=S.symbol||'?'; const cards=[['Symbol',S.symbol],['Price',S.price],['Regime',S.regime],['Tick',S.tick],['m / n',(S.m_count)+' / '+(S.n_count)+' @ h='+(S.h||'-')],['Signal',S.signal],['Provider',S.provider],['Bars',S.ohlcv_count!=null?S.ohlcv_count:S.bars],['Signals',S.signals],['Open simulated orders',(S.orders||[]).length],['Paused',S.paused?'YES':'no'],['Controls',S.controls?'on':'off']]; document.getElementById('cards').innerHTML=cards.map(c=>'<div class=card><div class=k>'+c[0]+'</div><div class=v>'+esc(c[1])+'</div></div>').join(''); const sel=document.getElementById('symSelect'); if(sel.options.length===0){sel.innerHTML=(S.symbols||[]).slice(0,200).map(s=>'<option>'+s+'</option>').join('')}; document.getElementById('chartHeader').textContent=(S.symbol||'')+'  |  Regime: '+(S.regime||'')+'  |  m/n: '+(S.m_count)+' / '+(S.n_count)+'  |  Signal: '+(S.signal||''); document.getElementById('gridBody').innerHTML=(S.ohlcv||[]).slice(-60).reverse().map(b=>'<tr><td>'+esc(b.timestamp)+'</td><td>'+b.open+'</td><td>'+b.high+'</td><td>'+b.low+'</td><td>'+b.close+'</td><td>'+b.volume+'</td></tr>').join(''); document.getElementById('regimeBody').innerHTML=(S.regime_map||[]).slice(-40).map(r=>'<tr><td>'+r.index+'</td><td>'+esc(r.regime)+'</td><td>'+(r.k?'Y':'')+'</td><td>'+(r.l?'Y':'')+'</td><td>'+r.premium+'</td><td>'+r.discount+'</td><td>'+r.hh+'</td><td>'+r.ll+'</td></tr>').join(''); document.getElementById('ordersBody').innerHTML=(S.orders||[]).map(o=>'<tr><td>#'+o.ticket+'</td><td>'+o.side+'</td><td>'+o.entry+'</td><td>'+o.sl+'</td><td>'+o.tp+'</td><td>'+o.lot+'</td><td>'+(o.pnl==null?'':o.pnl)+'</td><td><button onclick="ctl(\\'close\\',{ticket:'+o.ticket+'})">Close</button></td></tr>').join('')||'<tr><td colspan=8>No open simulated orders</td></tr>'; const proj=S.projection||{}; const meta=proj.meta||{}; const path=proj.path||[]; document.getElementById('projMeta').innerHTML='Kind: '+esc(meta.kind||'-')+'<br>Horizon: '+esc(meta.horizon||path.length)+'<br>Price now: '+esc(proj.current_price||S.price)+'<br>Signal: '+esc(proj.signal_level||'')+'<br>Path end: '+(path.length?esc(path[path.length-1].price):'-')+'<br>Trigger: '+esc(proj.trigger||'')+'<br>Computed: '+esc(proj.computed_at||''); document.getElementById('fvgList').innerHTML=(S.fvg||[]).map(f=>'<div>'+esc(f.type)+' @ '+esc(f.price)+' <span class=small>('+esc(f.source||'')+')</span></div>').join('')||'<div class=small>No FVG lines</div>'; const ss=S.signal_status||{}; document.getElementById('enginePanel').innerHTML='KC: '+ss.KC+' &middot; prime: '+ss.prime+' &middot; dime: '+ss.dime+' &middot; mem: '+ss.mem+' &middot; tag: '+ss.tag+' &middot; invert: '+ss.invert+' &middot; safety: '+ss.safety+'<br>on_track: '+ss.on_track_runs+' &middot; on_stand: '+ss.on_stand_runs+' &middot; trailing: '+(ss.trailing_stop_active?'active '+ss.trailing_stop_price:'-')+'<br>provider: '+esc(S.provider)+' &middot; updated: '+esc(S.updated); document.getElementById('botLog').innerHTML=(S.bot_log||[]).slice(-20).reverse().map(e=>'<div class=small>'+esc(e.ts)+' ['+esc(e.source)+'] '+esc(e.text)+' '+esc(e.result||'')+'</div>').join('')||'<div class=small>No bot relay activity yet. Send /help to the bot.</div>'; document.getElementById('toastStack').innerHTML=(S.recent||[]).slice(-20).reverse().map(t=>'<div class=toast>'+esc(JSON.stringify(t))+'</div>').join('');}
 function drawError(msg){const cv=document.getElementById('chartCanvas'); const ctx=cv.getContext('2d'); ctx.clearRect(0,0,cv.width,cv.height); ctx.fillStyle='#ff8888'; ctx.fillText('Server unreachable: '+msg,20,40); ctx.fillStyle='#aaccff'; ctx.fillText('Check terminal for Dashboard preview / OFF / FAILED, and DASHBOARD_PORT.',20,60)}
 function drawChart(){const cv=document.getElementById('chartCanvas'); const ctx=cv.getContext('2d'); try{if(cv.clientWidth>0&&cv.width!==cv.clientWidth) cv.width=cv.clientWidth}catch(e){} ctx.clearRect(0,0,cv.width,cv.height); if(!S||!Array.isArray(S.ohlcv)){ctx.fillStyle='#aaccff'; ctx.fillText('No OHLCV in /api/state response - check /health and /api/state',20,40); return} let bars=aggregate(S.ohlcv||[],TF); _aggCache=bars; if(!bars.length){ctx.fillStyle='#aaccff'; ctx.fillText('Waiting for OHLCV... (server reachable, engine has 0 bars - feed/seed failed, see logs)',20,40); ctx.fillText('Provider: '+(S.provider||'-')+' | updated: '+(S.updated||'-')+' | symbol: '+(S.symbol||'-'),20,60); ctx.fillText('Check terminal for Startup history seed / feed errors, then wait 1 bar-close (1 min).',20,80); return} clampOffsetBars(); const projPath=(showArc&&S.projection&&Array.isArray(S.projection.path))?S.projection.path:[]; const forward=projPath.length; const totalSlots=bars.length+forward; const viewLen=Math.max(1,visibleBars); const rightEdge=bars.length-offsetBars; let windowStart=rightEdge-viewLen; const _visLeft=Math.max(0,Math.floor(windowStart)), _visRight=Math.min(bars.length,Math.ceil(windowStart+viewLen)); if(showArc&&!projPath.length){ctx.fillStyle='#cc88ff'; ctx.font='12px monospace'; ctx.textAlign='left'; const _pm=(S.projection&&S.projection.meta)||{}; ctx.fillText('ARC: no path - kind='+(S.projection&&S.projection.meta&&S.projection.meta.kind||'-')+' reason='+(_pm.reason||'-')+' trigger='+((S.projection&&S.projection.trigger)||'-')+' computed='+((S.projection&&S.projection.computed_at)||'-'),20,20); ctx.fillText('Wait for history replay, then press Refresh projection / Show ARC.',20,36)} const bb=showBB?computeBollingerFamily(bars):null; _famCache=bb; let prices=[]; for(let i=_visLeft;i<_visRight;i++){prices.push(bars[i].high,bars[i].low)} (S.fvg||[]).forEach(f=>prices.push(parseFloat(f.price))); (S.premium_series||[]).forEach(v=>{if(v>0) prices.push(v)}); (S.discount_series||[]).forEach(v=>{if(v>0) prices.push(v)}); projPath.forEach((p,k)=>{const slot=bars.length+k; if(slot>=windowStart&&slot<windowStart+viewLen) prices.push(parseFloat(p.price))}); if(bb){for(let pi=0;pi<bb.periods;pi++){for(let i=_visLeft;i<_visRight;i++){const u=bb.upper[pi][i], l=bb.lower[pi][i]; if(isFinite(u)) prices.push(u); if(isFinite(l)) prices.push(l)}}}; let mn=Math.min.apply(null,prices), mx=Math.max.apply(null,prices); if(!isFinite(mn)||!isFinite(mx)){ctx.fillStyle='#ff8888'; ctx.fillText('OHLCV bars have no valid prices (all NaN) - feed data is bad',20,40); return} if(mx===mn){mx=mn+1} const pad=(mx-mn)*0.08; mn-=pad; mx+=pad; const W=cv.width, H=cv.height, volH=showVol?50:0, plotH=H-volH-10; function y(p){return 10+(mx-p)/(mx-mn)*plotH} function xForSlot(slot){return (slot-windowStart+0.5)/viewLen*W}; ctx.strokeStyle='#1a2440'; ctx.beginPath(); for(let i=0;i<5;i++){const yy=10+i*plotH/4; ctx.moveTo(0,yy); ctx.lineTo(W,yy)}; ctx.stroke(); ctx.fillStyle='#aaccff'; ctx.font='10px monospace'; ctx.textAlign='left'; for(let i=0;i<5;i++){const yy=10+i*plotH/4; const pv=mx-(yy-10)/plotH*(mx-mn); ctx.fillText(pv.toFixed(2),4,yy-2)}; if(showVol){let mv=Math.max.apply(null,bars.map(b=>b.volume||0))||1; bars.forEach((b,i)=>{if(i<windowStart||i>=windowStart+viewLen) return; ctx.fillStyle=b.close>=b.open?'#0000ff':'#ff0000'; const h=(b.volume||0)/mv*volH; const xx=xForSlot(i); ctx.fillRect(xx-W/viewLen*0.4,H-h,W/viewLen*0.8,h)})}; if(bb){ctx.lineWidth=1; for(let pi=0;pi<bb.periods;pi++){const upArr=bb.upper[pi]; const loArr=bb.lower[pi]; ctx.strokeStyle=bb.upperColors[pi]; ctx.beginPath(); let started=false; for(let i=0;i<bars.length;i++){const bar=bars[i]; if(!bar||typeof bar.close!=='number'||!isFinite(bar.close)||bar.close<=0){started=false; continue} const v=upArr[i]; if(!isFinite(v)) {started=false; continue} const xx=xForSlot(i); const yy=y(v); if(!started){ctx.moveTo(xx,yy); started=true} else ctx.lineTo(xx,yy)}; ctx.stroke(); ctx.strokeStyle=bb.lowerColors[pi]; ctx.beginPath(); started=false; for(let i=0;i<bars.length;i++){const bar=bars[i]; if(!bar||typeof bar.close!=='number'||!isFinite(bar.close)||bar.close<=0){started=false; continue} const v=loArr[i]; if(!isFinite(v)) {started=false; continue} const xx=xForSlot(i); const yy=y(v); if(!started){ctx.moveTo(xx,yy); started=true} else ctx.lineTo(xx,yy)}; ctx.stroke()}}; bars.forEach((b,i)=>{if(i<windowStart||i>=windowStart+viewLen) return; const cx=xForSlot(i), bw=Math.max(2,W/viewLen*0.7); if(chartType==='LINE'){ctx.strokeStyle='#44ddff'; ctx.beginPath(); if(i>0) ctx.moveTo(xForSlot(i-1),y(bars[i-1].close)); else ctx.moveTo(cx,y(b.close)); ctx.lineTo(cx,y(b.close)); ctx.stroke(); return}; ctx.strokeStyle=b.close>=b.open?'#0000ff':'#ff0000'; ctx.fillStyle=ctx.strokeStyle; ctx.beginPath(); ctx.moveTo(cx,y(b.high)); ctx.lineTo(cx,y(b.low)); ctx.stroke(); ctx.fillRect(cx-bw/2,y(Math.max(b.open,b.close)),bw,Math.max(1,Math.abs(y(b.open)-y(b.close))))}); ctx.strokeStyle='rgba(170,102,255,0.5)'; ctx.setLineDash([4,4]); ctx.beginPath(); let st=false; const _prem=(S.premium_series||[]).slice(-bars.length); const _offP=Math.max(0,bars.length-_prem.length); _prem.forEach((v,i)=>{if(!v||v<=0){st=false; return} const xx=xForSlot(i+_offP); if(!st){ctx.moveTo(xx,y(v)); st=true} else ctx.lineTo(xx,y(v))}); ctx.stroke(); ctx.beginPath(); st=false; const _disc=(S.discount_series||[]).slice(-bars.length); const _offD=Math.max(0,bars.length-_disc.length); _disc.forEach((v,i)=>{if(!v||v<=0){st=false; return} const xx=xForSlot(i+_offD); if(!st){ctx.moveTo(xx,y(v)); st=true} else ctx.lineTo(xx,y(v))}); ctx.stroke(); ctx.setLineDash([]); (S.fvg||[]).forEach(f=>{const p=parseFloat(f.price); ctx.strokeStyle=(f.type==='top'?'#4488ff':'#ff4466'); ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(0,y(p)); ctx.lineTo(W,y(p)); ctx.stroke(); ctx.setLineDash([])}); const ss=S.signal_status||{}; if(ss.trailing_stop_active){const p=parseFloat(ss.trailing_stop_price); if(!isNaN(p)&&p>0){ctx.strokeStyle='#ffaa44'; ctx.setLineDash([2,3]); ctx.beginPath(); ctx.moveTo(0,y(p)); ctx.lineTo(W,y(p)); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle='#ffaa44'; ctx.fillText('trail '+p.toFixed(2),4,y(p)-4)}}; (S.recent_signals||[]).forEach(sig=>{if(sig.kind!=='signal') return; const p=parseFloat(sig.price); if(isNaN(p)) return; ctx.fillStyle=sig.type==='BUY'?'#00ff88':sig.type==='SELL'?'#ff4466':'#ffaa44'; ctx.beginPath(); ctx.arc(W-20,y(p),5,0,2*Math.PI); ctx.fill()}); if(projPath.length){const meta=(S.projection.meta||{}); const lastClose=parseFloat(bars[bars.length-1].close); const startSlot=bars.length-1; const startX=xForSlot(startSlot); const startY=y(lastClose); const grad=ctx.createLinearGradient(0,10,0,10+plotH); grad.addColorStop(0,'rgba(170,102,255,0.22)'); grad.addColorStop(1,'rgba(170,102,255,0.02)'); ctx.fillStyle=grad; ctx.beginPath(); ctx.moveTo(startX,startY); projPath.forEach((pt,k)=>{ctx.lineTo(xForSlot(bars.length+k),y(parseFloat(pt.price)))}); const lastX=xForSlot(bars.length+projPath.length-1); ctx.lineTo(lastX,10+plotH); ctx.lineTo(startX,10+plotH); ctx.closePath(); ctx.fill(); ctx.lineWidth=4; ctx.strokeStyle='rgba(170,102,255,0.25)'; ctx.setLineDash([]); ctx.beginPath(); ctx.moveTo(startX,startY); projPath.forEach((pt,k)=>{ctx.lineTo(xForSlot(bars.length+k),y(parseFloat(pt.price)))}); ctx.stroke(); ctx.lineWidth=2; ctx.strokeStyle='#cc88ff'; ctx.setLineDash([6,4]); ctx.beginPath(); ctx.moveTo(startX,startY); projPath.forEach((pt,k)=>{ctx.lineTo(xForSlot(bars.length+k),y(parseFloat(pt.price)))}); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth=1; if(rightEdge<=bars.length&&projPath.length){ctx.fillStyle='rgba(20,10,40,0.92)'; ctx.fillRect(W-210,14,206,20); ctx.fillStyle='#cc88ff'; ctx.font='11px monospace'; ctx.textAlign='left'; ctx.fillText('ARC -> '+projPath.length+' bars off-screen, drag left',W-204,28)} const seamX=(bars.length-windowStart)/viewLen*W; if(seamX>=0&&seamX<=W){ctx.strokeStyle='rgba(170,102,255,0.8)'; ctx.setLineDash([2,3]); ctx.beginPath(); ctx.moveTo(seamX,10); ctx.lineTo(seamX,10+plotH); ctx.stroke(); ctx.setLineDash([]); ctx.fillStyle='#cc88ff'; ctx.font='10px monospace'; ctx.textAlign='left'; ctx.fillText('-> forward',Math.min(seamX+4,W-70),20)}; const endPrice=projPath[projPath.length-1].price; const label=((meta.kind||'arc')+' '+(S.projection.trigger||'')+' -> '+endPrice).trim(); ctx.font='11px monospace'; const tw=ctx.measureText(label).width+12; let lx=lastX+6; if(lx+tw>W) lx=W-tw-2; let ly=y(parseFloat(endPrice))-18; if(ly<12) ly=12; ctx.fillStyle='rgba(20,10,40,0.9)'; ctx.fillRect(lx,ly,tw,16); ctx.fillStyle='#cc88ff'; ctx.textAlign='left'; ctx.fillText(label,lx+6,ly+12)}; if(cross.x!=null){ctx.strokeStyle='#6688aa'; ctx.setLineDash([3,3]); ctx.beginPath(); ctx.moveTo(cross.x,0); ctx.lineTo(cross.x,H); ctx.moveTo(0,cross.y); ctx.lineTo(W,cross.y); ctx.stroke(); ctx.setLineDash([])}}
 function drawSubPanels(){const stack=document.getElementById('subPanelStack'); stack.innerHTML=''; subPanels.forEach(name=>{const div=document.createElement('div'); div.className='panel'; div.innerHTML='<b>'+name+'</b> <button onclick="subPanels=subPanels.filter(x=>x!==\\''+name+'\\');render()">Remove</button><canvas width=900 height=90></canvas>'; stack.appendChild(div); const cv=div.querySelector('canvas'); const ctx=cv.getContext('2d'); const series=(S.indicators||{})[name]||[]; if(!series.length) return; const mn=Math.min.apply(null,series), mx=Math.max.apply(null,series)||mn+1; ctx.strokeStyle='#44ffcc'; ctx.beginPath(); series.forEach((v,i)=>{const xx=i/Math.max(series.length-1,1)*cv.width; const yy=10+(mx-v)/(mx-mn)*70; if(i===0) ctx.moveTo(xx,yy); else ctx.lineTo(xx,yy)}); ctx.stroke()})}
@@ -688,12 +552,6 @@ class _H(BaseHTTPRequestHandler):
         except Exception:
             return {}
     def _check_control_auth(self, body):
-        # B-fixed (\u00a77.1) read-vs-write auth asymmetry, intentional: GET
-        # reads are unauthenticated by design (this server binds 127.0.0.1
-        # only). Only writes go through this check - POST / DELETE control
-        # endpoints require ENABLE_DASHBOARD_CONTROLS=1 AND a matching
-        # DASHBOARD_TOKEN (JSON body `token` or X-Dashboard-Token header).
-        # POST /handshake is the one write that does NOT use this check.
         if not CONTROLS_ENABLED:
             return False
         import hmac
@@ -763,9 +621,7 @@ class _H(BaseHTTPRequestHandler):
             if path == "/diagnostics":
                 st = _state(); self._send_json(200, {"diagnostics": st.get("signal_status"), "symbol": st.get("symbol"), "price": st.get("price"), "provider": st.get("provider"), "ohlcv_count": st.get("ohlcv_count"), "signal_count": st.get("signal_count"), "simulated": True}); return
             if path == "/handshake":
-                # GET is liveness only: it does NOT authenticate a user.
-                # Real auth is POST /handshake with signed initData.
-                self._send_json(200, {"ok": True, "authenticated": False, "simulated": True, "dashboard": "twa-like", "bot_relay": "getUpdates-polling"}); return
+                self._send_json(200, {"ok": True, "simulated": True, "dashboard": "twa-like", "bot_relay": "getUpdates-polling"}); return
             self._send_json(404, {"error": "not_found", "path": path})
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -782,17 +638,8 @@ class _H(BaseHTTPRequestHandler):
         body = self._read_json()
         try:
             if path == "/handshake":
-                # FIX (handshake): verify initData signature. The old code
-                # returned ok=True with whatever user_id/username the
-                # caller put in the body, so {"user_id":"999",
-                # "username":"attacker","initData":"FAKE"} was accepted.
-                # Now: no valid signature -> 401. The trusted identity is
-                # the `user` inside the signed initData, not body fields.
-                init = body.get("initData") or body.get("init_data") or ""
-                user, err = _verify_telegram_init_data(init, _bot_token_for_handshake())
-                if err:
-                    self._send_json(401, {"ok": False, "error": err, "simulated": True}); return
-                self._send_json(200, {"ok": True, "user_id": str(user.get("id", "")), "username": str(user.get("username", "") or ""), "first_name": str(user.get("first_name", "") or ""), "initData_present": True, "simulated": True}); return
+                init = body.get("initData") or body.get("init_data") or ""; user_id = body.get("user_id") or body.get("userId") or ""; username = body.get("username") or ""
+                self._send_json(200, {"ok": True, "user_id": str(user_id), "username": str(username), "initData_present": bool(init), "simulated": True}); return
             if path == "/api/control":
                 if not self._check_control_auth(body):
                     self._send_json(403, {"error": "controls_disabled_or_bad_token", "hint": "Set ENABLE_DASHBOARD_CONTROLS=1 and DASHBOARD_TOKEN, then send token in body or X-Dashboard-Token header."}); return
@@ -804,11 +651,7 @@ class _H(BaseHTTPRequestHandler):
             if path == "/symbol":
                 if not self._check_control_auth(body): self._send_json(403, {"error": "controls_disabled_or_bad_token"}); return
                 self._send_json(200, _do_control("symbol", body)); return
-            # B-fixed (\u00a77.3): POST /order is singular only. The old plural
-            # alias POST /orders is removed - it falls through to the 404
-            # not_found at the end of do_POST. GET /orders (read-only, above)
-            # is unaffected.
-            if path == "/order":
+            if path in ("/orders", "/order"):
                 if not self._check_control_auth(body): self._send_json(403, {"error": "controls_disabled_or_bad_token"}); return
                 self._send_json(200, _do_control("order", body)); return
             if path == "/order/close":
@@ -831,40 +674,12 @@ class _H(BaseHTTPRequestHandler):
             try: self._send_json(500, {"error": str(e)})
             except Exception: pass
     def do_DELETE(self):
-        # B-fixed: same path normalisation as do_GET/do_POST (proxy prefix
-        # strip + trailing-slash strip) so DELETE /fvg/<id> works under
-        # /proxy/8080/ too. Unknown DELETE routes -> 404 not_found; there
-        # is no 405 anywhere in Fixed B.
-        raw_path = self.path.split("?")[0]
-        path = re.sub(r"^/proxy/\d+", "", raw_path) or "/"
-        if len(path) > 1 and path.endswith("/"):
-            path = path.rstrip("/") or "/"
+        path = self.path.split("?")[0]
         try:
             if path == "/fvg":
                 body = self._read_json()
                 if not self._check_control_auth(body): self._send_json(403, {"error": "controls_disabled_or_bad_token"}); return
                 self._send_json(200, _do_control("fvg_clear", {})); return
-            if path == "/orders":
-                # B-fixed (\u00a77.4): DELETE /orders closes ALL open orders
-                # -> 200 close_order(all=True) result. GET /orders (read-only)
-                # is unaffected.
-                body = self._read_json()
-                if not self._check_control_auth(body): self._send_json(403, {"error": "controls_disabled_or_bad_token"}); return
-                self._send_json(200, _do_control("close", {"ticket": "all"})); return
-            m = re.fullmatch(r"/fvg/(-?\d+)", path)
-            if m:
-                # B-fixed (\u00a77.4): DELETE /fvg/<id> removes the single
-                # anchor at merged-list index <id>. 200 + removed entry on
-                # success; 404 {"error": "fvg_not_found"} when the index
-                # does not exist. A non-numeric /fvg/<x> is not this route
-                # - it falls through to the generic 404 not_found below.
-                body = self._read_json()
-                if not self._check_control_auth(body): self._send_json(403, {"error": "controls_disabled_or_bad_token"}); return
-                removed = _delete_fvg_at(int(m.group(1)))
-                if removed is None:
-                    self._send_json(404, {"error": "fvg_not_found", "id": m.group(1), "simulated": True}); return
-                fl = _fvg_list()
-                self._send_json(200, {"ok": True, "removed": removed, "fvg": fl, "fvgs": fl, "count": len(fl), "simulated": True}); return
             self._send_json(404, {"error": "not_found", "path": path})
         except (BrokenPipeError, ConnectionResetError):
             pass
